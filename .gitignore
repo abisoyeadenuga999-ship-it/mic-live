@@ -8,3 +8,4 @@ backend/mic-api
 backups/
 Websites Instructions.docx
 *.log
+.neon
