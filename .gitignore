@@ -1,0 +1,10 @@
+.env
+.env.selfhost*
+.DS_Store
+node_modules/
+frontend/dist/
+backend/bin/
+backend/mic-api
+backups/
+Websites Instructions.docx
+*.log

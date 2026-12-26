@@ -1,0 +1,275 @@
+-- My Incurred Cost (MIC) — v4 Payment-Free Master Schema (PostgreSQL 15+)
+-- Strict mapping: ObjectId -> uuid, Decimal128 -> numeric(20,8), Date -> timestamptz (UTC), Embedded -> jsonb
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- 1. Accounts / Users (no account_type tiers or subscription_status in v4)
+CREATE TABLE IF NOT EXISTS users (
+    id                 uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    email              text NOT NULL UNIQUE,
+    password_hash      text NOT NULL,
+    name               text NOT NULL DEFAULT '',
+    raw_retention_days integer NOT NULL DEFAULT 90 CHECK (raw_retention_days >= 1),
+    created_at         timestamptz NOT NULL DEFAULT now()
+);
+
+-- Dashboard login sessions (stores SHA-256 hash of bearer/cookie token only)
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash text PRIMARY KEY,
+    user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+
+-- Pending signup OTP verifications (3-minute TTL + per-email request & guess caps; stores SHA-256 code_hash only)
+CREATE TABLE IF NOT EXISTS signup_verifications (
+    email           text PRIMARY KEY,
+    name            text NOT NULL DEFAULT '',
+    password_hash   text NOT NULL,
+    code_hash       text NOT NULL,
+    expires_at      timestamptz NOT NULL,
+    request_count   integer NOT NULL DEFAULT 1,
+    window_start    timestamptz NOT NULL DEFAULT now(),
+    verify_attempts integer NOT NULL DEFAULT 0,
+    last_sent_at    timestamptz NOT NULL DEFAULT now()
+);
+
+-- 2. Sites (each site maps to a cloud tag key + value)
+CREATE TABLE IF NOT EXISTS sites (
+    id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id         uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name            text NOT NULL,
+    cloud_tag_key   text NOT NULL,
+    cloud_tag_value text NOT NULL,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (user_id, cloud_tag_key, cloud_tag_value)
+);
+CREATE INDEX IF NOT EXISTS idx_sites_user_id ON sites(user_id);
+
+-- 3. Customers (optional, Phase 3 internal tracking)
+CREATE TABLE IF NOT EXISTS customers (
+    id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    site_id    uuid REFERENCES sites(id) ON DELETE SET NULL,
+    name       text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_customers_user_id ON customers(user_id);
+
+-- 4. Per-Site API Keys (Phase 2 ingestion; stores hash + prefix only, never raw key)
+CREATE TABLE IF NOT EXISTS api_keys (
+    id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    site_id    uuid NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    key_hash   text NOT NULL UNIQUE,
+    prefix     text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_site_id ON api_keys(site_id);
+
+-- 5. Cloud Integrations (Rule 7: config holds non-secret settings; secret_ref points to secrets manager/env)
+CREATE TABLE IF NOT EXISTS integrations (
+    id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id             uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider            text NOT NULL CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel')),
+    auth_type           text NOT NULL CHECK (auth_type IN ('iam_role', 'export', 'token', 'oauth')),
+    config              jsonb NOT NULL DEFAULT '{}'::jsonb,
+    secret_ref          text,
+    sync_interval_hours integer NOT NULL DEFAULT 12 CHECK (sync_interval_hours >= 1),
+    status              text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'error', 'revoked')),
+    last_synced_at      timestamptz,
+    last_error          text,
+    cost_as_of          timestamptz,
+    created_at          timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_integrations_user_id ON integrations(user_id);
+
+-- 6. Cloud Costs (imported provider billing lines; site_id = NULL means unallocated)
+CREATE TABLE IF NOT EXISTS cloud_costs (
+    id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id        uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    integration_id uuid NOT NULL REFERENCES integrations(id) ON DELETE CASCADE,
+    provider       text NOT NULL CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel')),
+    site_id        uuid REFERENCES sites(id) ON DELETE SET NULL,
+    service        text NOT NULL,
+    cost           numeric(20,8) NOT NULL,
+    currency       text NOT NULL DEFAULT 'USD',
+    cost_usd       numeric(20,8) NOT NULL,
+    fx_rate        numeric(20,8) NOT NULL DEFAULT 1,
+    usage_start    timestamptz NOT NULL,
+    usage_end      timestamptz NOT NULL,
+    tags           jsonb NOT NULL DEFAULT '{}'::jsonb,
+    line_key       text NOT NULL,
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (integration_id, line_key)
+);
+CREATE INDEX IF NOT EXISTS idx_cloud_costs_user_period ON cloud_costs(user_id, usage_start, usage_end);
+CREATE INDEX IF NOT EXISTS idx_cloud_costs_site_id ON cloud_costs(site_id);
+
+-- 7. Raw Usage Events (Phase 2 native metering)
+CREATE TABLE IF NOT EXISTS usage_events (
+    id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    site_id           uuid NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    customer_id       uuid REFERENCES customers(id) ON DELETE SET NULL,
+    event_id          text NOT NULL,
+    event_type        text NOT NULL CHECK (event_type IN ('bandwidth', 'storage_snapshot', 'api_call', 'page_view', 'compute')),
+    amount            numeric(20,8) NOT NULL,
+    unit              text NOT NULL,
+    timestamp         timestamptz NOT NULL,
+    received_at       timestamptz NOT NULL DEFAULT now(),
+    rolled_up_at      timestamptz,
+    billing_timestamp timestamptz NOT NULL,
+    UNIQUE (site_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_events_unrolled ON usage_events(site_id, billing_timestamp) WHERE rolled_up_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_usage_events_bucket ON usage_events(site_id, event_type, billing_timestamp);
+
+-- Phase 2: last hourly rollup run (drives usage_as_of)
+CREATE TABLE IF NOT EXISTS rollup_state (
+    id          boolean PRIMARY KEY DEFAULT true CHECK (id),
+    last_run_at timestamptz
+);
+
+-- 8. Usage Rollups (Phase 2; requires PostgreSQL 15+ for UNIQUE NULLS NOT DISTINCT)
+CREATE TABLE IF NOT EXISTS usage_rollups (
+    id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    site_id      uuid NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    customer_id  uuid REFERENCES customers(id) ON DELETE SET NULL,
+    event_type   text NOT NULL,
+    unit         text NOT NULL,
+    granularity  text NOT NULL CHECK (granularity IN ('hour', 'day', 'month')),
+    bucket_start timestamptz NOT NULL,
+    amount       numeric(20,8) NOT NULL,
+    event_count  integer NOT NULL DEFAULT 0,
+    UNIQUE NULLS NOT DISTINCT (site_id, customer_id, event_type, granularity, bucket_start)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_rollups_lookup ON usage_rollups(site_id, granularity, bucket_start DESC);
+
+-- 9. Immutable Billing Rates (Phase 3; append-only with effective_date)
+CREATE TABLE IF NOT EXISTS billing_rates (
+    id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id        uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    site_id        uuid REFERENCES sites(id) ON DELETE CASCADE,
+    event_type     text NOT NULL,
+    rate_per_unit  numeric(20,8) NOT NULL,
+    unit           text NOT NULL,
+    currency       text NOT NULL DEFAULT 'USD',
+    effective_date timestamptz NOT NULL,
+    created_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_billing_rates_lookup ON billing_rates(user_id, event_type, effective_date DESC);
+
+-- 10. Period Totals (v4: status is open or final only; all totals in USD)
+CREATE TABLE IF NOT EXISTS billing_totals (
+    id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    site_id       uuid NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    customer_id   uuid REFERENCES customers(id) ON DELETE SET NULL,
+    period_start  timestamptz NOT NULL,
+    period_end    timestamptz NOT NULL,
+    usage_charges numeric(20,8) NOT NULL DEFAULT 0,
+    cloud_cost    numeric(20,8) NOT NULL DEFAULT 0,
+    margin        numeric(20,8) NOT NULL DEFAULT 0,
+    breakdown     jsonb NOT NULL DEFAULT '{}'::jsonb,
+    usage_as_of   timestamptz,
+    cost_as_of    timestamptz,
+    status        text NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'final')),
+    currency      text NOT NULL DEFAULT 'USD',
+    UNIQUE NULLS NOT DISTINCT (site_id, customer_id, period_start)
+);
+
+-- 11. Refresh Snapshots (Phase 5 sync-to-sync change deltas; site_id = NULL for unallocated)
+CREATE TABLE IF NOT EXISTS refresh_snapshots (
+    id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id       uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    site_id       uuid REFERENCES sites(id) ON DELETE CASCADE,
+    taken_at      timestamptz NOT NULL,
+    period_start  timestamptz NOT NULL,
+    running_cost  numeric(20,8) NOT NULL DEFAULT 0,
+    usage_charges numeric(20,8) NOT NULL DEFAULT 0,
+    margin        numeric(20,8) NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_refresh_snapshots_lookup ON refresh_snapshots(user_id, site_id, taken_at DESC);
+
+-- 12. Cross-Check Rules (Phase 4: Provider Billed vs. App Metered Variance Thresholds)
+CREATE TABLE IF NOT EXISTS crosscheck_rules (
+    id                    uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id               uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    site_id               uuid REFERENCES sites(id) ON DELETE CASCADE,
+    name                  text NOT NULL,
+    provider              text NOT NULL DEFAULT 'aws' CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', '*')),
+    service_filter        text NOT NULL DEFAULT '*',
+    event_type            text NOT NULL CHECK (event_type IN ('bandwidth', 'storage_snapshot', 'api_call', 'page_view', 'compute')),
+    expected_usd_per_unit numeric(20,8) NOT NULL CHECK (expected_usd_per_unit >= 0),
+    tolerance_pct         numeric(10,4) NOT NULL DEFAULT 10.0000 CHECK (tolerance_pct >= 0),
+    min_drift_usd         numeric(20,8) NOT NULL DEFAULT 0.50000000 CHECK (min_drift_usd >= 0),
+    created_at            timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_crosscheck_rules_user ON crosscheck_rules(user_id);
+
+-- 13. Budget-Alert Webhook Endpoints (Phase 5; stores SHA-256 token_hash + secret_ref only, never raw secret)
+CREATE TABLE IF NOT EXISTS webhook_endpoints (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id     uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider    text NOT NULL CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', '*')),
+    label       text NOT NULL,
+    prefix      text NOT NULL,
+    token_hash  text NOT NULL UNIQUE,
+    secret_ref  text NOT NULL DEFAULT 'env:MIC_WEBHOOK_SECRET',
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    revoked_at  timestamptz
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_endpoints_user ON webhook_endpoints(user_id);
+
+-- 14. Budget Alerts (Phase 5 inbound signed provider budget notifications)
+CREATE TABLE IF NOT EXISTS budget_alerts (
+    id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id         uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    site_id         uuid REFERENCES sites(id) ON DELETE SET NULL,
+    endpoint_id     uuid REFERENCES webhook_endpoints(id) ON DELETE SET NULL,
+    provider        text NOT NULL CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel')),
+    budget_name     text NOT NULL,
+    severity        text NOT NULL DEFAULT 'warning' CHECK (severity IN ('info', 'warning', 'critical')),
+    threshold_usd   numeric(20,8) NOT NULL DEFAULT 0,
+    actual_usd      numeric(20,8) NOT NULL DEFAULT 0,
+    currency        text NOT NULL DEFAULT 'USD',
+    message         text NOT NULL DEFAULT '',
+    signature_valid boolean NOT NULL DEFAULT false,
+    raw_payload     jsonb NOT NULL DEFAULT '{}'::jsonb,
+    received_at     timestamptz NOT NULL DEFAULT now(),
+    acknowledged_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS idx_budget_alerts_user_time ON budget_alerts(user_id, received_at DESC);
+
+-- Idempotent constraint upgrade so existing PostgreSQL volumes accept 'cpanel' across all provider tables
+DO $$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN
+        SELECT conrelid::regclass::text AS tbl, conname
+        FROM pg_constraint
+        WHERE contype = 'c'
+          AND conrelid IN (
+              'integrations'::regclass,
+              'cloud_costs'::regclass,
+              'crosscheck_rules'::regclass,
+              'webhook_endpoints'::regclass,
+              'budget_alerts'::regclass
+          )
+          AND pg_get_constraintdef(oid) LIKE '%provider%'
+    LOOP
+        EXECUTE format('ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I', r.tbl, r.conname);
+    END LOOP;
+
+    ALTER TABLE integrations ADD CONSTRAINT integrations_provider_check
+        CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel'));
+    ALTER TABLE cloud_costs ADD CONSTRAINT cloud_costs_provider_check
+        CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel'));
+    ALTER TABLE crosscheck_rules ADD CONSTRAINT crosscheck_rules_provider_check
+        CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', '*'));
+    ALTER TABLE webhook_endpoints ADD CONSTRAINT webhook_endpoints_provider_check
+        CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', '*'));
+    ALTER TABLE budget_alerts ADD CONSTRAINT budget_alerts_provider_check
+        CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel'));
+END $$;

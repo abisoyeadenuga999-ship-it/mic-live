@@ -1,0 +1,1428 @@
+import React, { useEffect, useState } from 'react';
+import { api } from '../api/client';
+import { PasswordInput } from './PublicPages';
+import { CountUp, ShimmerRows, SlidingTabs, ValidTick, useSentState } from '../components/MicroUI';
+
+const fmtUSD2 = (v) => `$${Number(v || 0).toFixed(2)}`;
+const fmtUSD4 = (v) => `$${Number(v || 0).toFixed(4)}`;
+
+function fmtTimestamp(iso) {
+  if (!iso) return 'Not synced yet';
+  const d = new Date(iso);
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+}
+
+function getLocalTZName() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
+  } catch {
+    return 'Local';
+  }
+}
+
+export function OverviewScreen({ costs, daily, integrations, crosscheck, navigate, onQuickSync, syncing }) {
+  const [expanded, setExpanded] = useState({ unallocated: true });
+  const [sentKey, markSent] = useSentState();
+  const total = Number(costs?.total_cloud_cost || 0);
+  const allocated = Number(costs?.allocated_cloud_cost || 0);
+  const allocPct = total > 0 ? Math.min(100, Math.round((allocated / total) * 100)) : 0;
+
+  const activeCloud = integrations.find((i) => i.status === 'active') || integrations[0];
+  const recentDays = (daily?.days || []).slice(0, 6);
+  const [syncErr, setSyncErr] = useState('');
+
+  function toggleRow(key) {
+    setExpanded((prev) => ({ ...prev, [key]: !prev[key] }));
+  }
+
+  return (
+    <div>
+      <div className="page-hdr">
+        <div>
+          <h1 className="page-title">Month-to-Date Cost Ledger</h1>
+          <div className="page-sub">
+            Billing boundary: UTC month · Timezone: {getLocalTZName()} · Cloud cost as of:{' '}
+            <strong>{fmtTimestamp(costs?.cost_as_of)}</strong> · Usage rolled up:{' '}
+            <strong>{fmtTimestamp(costs?.usage_as_of)}</strong>
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {activeCloud ? (
+            <button
+              type="button"
+              className={`btn ${sentKey === 'sync' ? 'btn-sent' : ''}`}
+              disabled={syncing}
+              onClick={async () => {
+                setSyncErr('');
+                try {
+                  await onQuickSync(activeCloud.id);
+                  markSent('sync');
+                } catch (err) {
+                  setSyncErr(err.message);
+                }
+              }}
+            >
+              {syncing ? 'Syncing Cloud...' : sentKey === 'sync' ? '✓ Synced' : `Sync ${activeCloud.provider.toUpperCase()} Now`}
+            </button>
+          ) : (
+            <button type="button" className="btn" onClick={() => navigate('/app/integrations')}>
+              Connect Cloud Provider
+            </button>
+          )}
+          <button type="button" className="btn btn-outline" onClick={() => navigate('/app/sites')}>
+            Manage Sites
+          </button>
+        </div>
+      </div>
+
+      {syncErr && <div className="banner-err">{syncErr}</div>}
+
+      <section className="summary-strip" aria-label="Reconciliation Totals">
+        <div className="summary-cell">
+          <div className="cell-label">Total AWS Month-to-Date</div>
+          <div className="cell-figure">
+            <CountUp value={costs?.total_cloud_cost || 0} decimals={2} prefix="$" />
+          </div>
+          <div className="cell-sub mono">${costs?.total_cloud_cost || '0.00000000'} USD</div>
+        </div>
+
+        <div className="summary-cell">
+          <div className="cell-label">Allocated to Sites ({allocPct}%)</div>
+          <div className="cell-figure" style={{ color: 'var(--ok)' }}>
+            <CountUp value={costs?.allocated_cloud_cost || 0} decimals={2} prefix="$" />
+          </div>
+          <div className="cell-sub mono">${costs?.allocated_cloud_cost || '0.00000000'} USD</div>
+          <div className="alloc-bar" title={`${allocPct}% allocated`}>
+            <div className="alloc-bar-fill" style={{ width: `${allocPct}%` }} />
+          </div>
+        </div>
+
+        <div className="summary-cell">
+          <div className="cell-label">Unallocated (Untagged)</div>
+          <div className="cell-figure" style={{ color: 'var(--warn)' }}>
+            <CountUp value={costs?.unallocated_cloud_cost || 0} decimals={2} prefix="$" />
+          </div>
+          <div className="cell-sub mono">${costs?.unallocated_cloud_cost || '0.00000000'} USD</div>
+        </div>
+      </section>
+
+      {Number(crosscheck?.mismatch_count || 0) > 0 && (
+        <div
+          className="sheet"
+          style={{
+            marginBottom: 18,
+            padding: '12px 16px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 12,
+            flexWrap: 'wrap',
+            borderColor: 'var(--err)'
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <span className="tag tag-err">{crosscheck.mismatch_count} Mismatch(es)</span>
+            <span style={{ fontSize: 13.5 }}>
+              Provider billing and metered usage differ on {crosscheck.mismatch_count} check(s) this month.
+            </span>
+          </div>
+          <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/app/crosscheck')}>
+            Review Cross-Check &rarr;
+          </button>
+        </div>
+      )}
+
+      <div className="sheet" style={{ marginBottom: 22 }}>
+        <div className="sheet-head">
+          <div>
+            <h2 className="sheet-title">Per-Site & Unallocated Attribution</h2>
+            <div className="field-hint">
+              Click any row to inspect the underlying AWS services. Allocated + Unallocated matches your AWS Billing grand total.
+            </div>
+          </div>
+          <span className="tag">Last sync: {fmtTimestamp(costs?.last_synced_at)}</span>
+        </div>
+
+        <div className="table-scroll">
+          <table className="ledger-table">
+            <thead>
+              <tr>
+                <th>Site / Bucket</th>
+              <th>Tag Mapping</th>
+              <th className="num">Share</th>
+              <th className="num">MTD (USD)</th>
+              <th className="num">Exact (8-dec)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(costs?.sites || []).map((site) => {
+              const sCost = Number(site.cloud_cost || 0);
+              const pct = total > 0 ? ((sCost / total) * 100).toFixed(1) : '0.0';
+              const isOpen = !!expanded[site.site_id];
+              return (
+                <React.Fragment key={site.site_id}>
+                  <tr
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => toggleRow(site.site_id)}
+                  >
+                    <td>
+                      <strong>{site.name}</strong>
+                      <div className="field-hint">
+                        {site.services?.length || 0} AWS service(s) {isOpen ? '▾' : '▸'}
+                      </div>
+                    </td>
+                    <td>
+                      <span className="tag">
+                        {site.cloud_tag_key}={site.cloud_tag_value}
+                      </span>
+                    </td>
+                    <td className="num">{pct}%</td>
+                    <td className="num">
+                      <strong>{fmtUSD2(site.cloud_cost)}</strong>
+                    </td>
+                    <td className="num" style={{ color: 'var(--ink-3)' }}>
+                      ${site.cloud_cost}
+                    </td>
+                  </tr>
+                  {isOpen &&
+                    (site.services || []).map((sv) => (
+                      <tr key={`${site.site_id}-${sv.service}`} style={{ background: 'var(--subtle)' }}>
+                        <td colSpan={3} style={{ paddingLeft: 32, color: 'var(--ink-2)', fontSize: 12.5 }}>
+                          {sv.service}
+                        </td>
+                        <td className="num" style={{ fontSize: 12.5 }}>{fmtUSD4(sv.cost_usd)}</td>
+                        <td className="num" style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>${sv.cost_usd}</td>
+                      </tr>
+                    ))}
+                </React.Fragment>
+              );
+            })}
+
+            <tr
+              style={{ cursor: 'pointer' }}
+              onClick={() => toggleRow('unallocated')}
+            >
+              <td>
+                <strong style={{ color: 'var(--warn)' }}>Unallocated</strong>
+                <div className="field-hint">
+                  {costs?.unallocated?.services?.length || 0} untagged AWS service(s) {expanded.unallocated ? '▾' : '▸'}
+                </div>
+              </td>
+              <td>
+                <span className="tag tag-warn">site_id = NULL</span>
+              </td>
+              <td className="num">
+                {total > 0 ? ((Number(costs?.unallocated_cloud_cost || 0) / total) * 100).toFixed(1) : '0.0'}%
+              </td>
+              <td className="num" style={{ color: 'var(--warn)' }}>
+                <strong>{fmtUSD2(costs?.unallocated_cloud_cost)}</strong>
+              </td>
+              <td className="num" style={{ color: 'var(--ink-3)' }}>
+                ${costs?.unallocated_cloud_cost || '0.00000000'}
+              </td>
+            </tr>
+            {expanded.unallocated &&
+              (costs?.unallocated?.services || []).map((sv) => (
+                <tr key={`unalloc-${sv.service}`} style={{ background: 'var(--subtle)' }}>
+                  <td colSpan={3} style={{ paddingLeft: 32, color: 'var(--ink-2)', fontSize: 12.5 }}>
+                    {sv.service}
+                  </td>
+                  <td className="num" style={{ fontSize: 12.5 }}>{fmtUSD4(sv.cost_usd)}</td>
+                  <td className="num" style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>${sv.cost_usd}</td>
+                </tr>
+              ))}
+          </tbody>
+        </table>
+        </div>
+      </div>
+
+      <div className="sheet">
+        <div className="sheet-head">
+          <div>
+            <h2 className="sheet-title">Recent Daily Spend (UTC)</h2>
+            <div className="field-hint">Latest 6 billing days imported from AWS Cost Explorer</div>
+          </div>
+          <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/app/ledger')}>
+            Open Full Daily Ledger &rarr;
+          </button>
+        </div>
+        {recentDays.length === 0 ? (
+          <div className="sheet-body" style={{ color: 'var(--ink-3)' }}>
+            No daily billing rows imported yet. Connect your read-only AWS role and run a sync.
+          </div>
+        ) : (
+          <div className="table-scroll">
+            <table className="ledger-table">
+              <thead>
+                <tr>
+                  <th>Date (UTC)</th>
+                  <th>Top Services</th>
+                  <th className="num">Daily Total</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recentDays.map((d) => (
+                  <tr key={d.date_utc}>
+                    <td className="mono">{d.date_utc}</td>
+                    <td style={{ color: 'var(--ink-2)', fontSize: 12.5 }}>
+                      {(d.services || [])
+                        .slice(0, 3)
+                        .map((s) => `${s.service} (${fmtUSD4(s.cost_usd)})`)
+                        .join(' · ')}
+                    </td>
+                    <td className="num">
+                      <strong>{fmtUSD4(d.total_usd)}</strong>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function DailyLedgerScreen({ sites }) {
+  const [filter, setFilter] = useState('');
+  const [ledger, setLedger] = useState({ days: [] });
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    setLoading(true);
+    setError('');
+    api
+      .getDailyCosts(filter)
+      .then((res) => setLedger(res))
+      .catch((e) => setError(e.message))
+      .finally(() => setLoading(false));
+  }, [filter]);
+
+  const days = ledger.days || [];
+  const peak = days.reduce((m, d) => Math.max(m, Number(d.total_usd || 0)), 0);
+
+  return (
+    <div>
+      <div className="page-hdr">
+        <div>
+          <h1 className="page-title">Daily Cost Ledger</h1>
+          <div className="page-sub">
+            Day-by-day AWS Cost Explorer breakdown for the current UTC month ({ledger.period_start || 'MTD'})
+          </div>
+        </div>
+        <div style={{ minWidth: 220 }}>
+          <label htmlFor="ledger-scope" className="cell-label" style={{ display: 'block', marginBottom: 4 }}>
+            Scope Filter
+          </label>
+          <select
+            id="ledger-scope"
+            className="select"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          >
+            <option value="">All Account Spend</option>
+            <option value="unallocated">Unallocated (Untagged Only)</option>
+            {sites.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name} ({s.cloud_tag_key}={s.cloud_tag_value})
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {error && <div className="banner-err">{error}</div>}
+
+      <div className="sheet">
+        {loading ? (
+          <ShimmerRows rows={6} />
+        ) : days.length === 0 ? (
+          <div className="sheet-body" style={{ color: 'var(--ink-3)' }}>
+            No daily charges recorded for this scope in the current month.
+          </div>
+        ) : (
+          <div className="table-scroll">
+            <table className="ledger-table">
+              <thead>
+                <tr>
+                  <th style={{ width: 130 }}>Date (UTC)</th>
+                <th style={{ width: 140 }}>Relative Burn</th>
+                <th>Service Breakdown</th>
+                <th className="num">Daily Total</th>
+                <th className="num">Exact USD</th>
+              </tr>
+            </thead>
+            <tbody>
+              {days.map((d) => {
+                const amt = Number(d.total_usd || 0);
+                const barPct = peak > 0 ? Math.max(2, Math.round((amt / peak) * 100)) : 0;
+                return (
+                  <tr key={d.date_utc}>
+                    <td className="mono" style={{ fontWeight: 600 }}>{d.date_utc}</td>
+                    <td style={{ verticalAlign: 'middle' }}>
+                      <div className="day-bar-track">
+                        <div className="day-bar-fill" style={{ width: `${barPct}%` }} />
+                      </div>
+                    </td>
+                    <td style={{ fontSize: 12.5, color: 'var(--ink-2)' }}>
+                      {(d.services || []).map((sv) => (
+                        <div key={sv.service} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '1px 0' }}>
+                          <span>{sv.service}</span>
+                          <span className="mono">{fmtUSD4(sv.cost_usd)}</span>
+                        </div>
+                      ))}
+                    </td>
+                    <td className="num">
+                      <strong>{fmtUSD2(d.total_usd)}</strong>
+                    </td>
+                    <td className="num" style={{ color: 'var(--ink-3)' }}>
+                      ${d.total_usd}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function SitesScreen({ costs, onRefresh }) {
+  const [form, setForm] = useState({ name: '', cloud_tag_key: 'Site', cloud_tag_value: '' });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [sentKey, markSent] = useSentState();
+
+  async function handleAdd(e) {
+    e.preventDefault();
+    if (busy) return;
+    setError('');
+    setBusy(true);
+    try {
+      await api.createSite(form);
+      setForm({ ...form, name: '', cloud_tag_value: '' });
+      markSent('site');
+      await onRefresh();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRemove(site) {
+    if (!window.confirm(`Remove site "${site.name}"? Its imported cloud costs will return to Unallocated.`)) {
+      return;
+    }
+    setError('');
+    try {
+      await api.deleteSite(site.site_id);
+      await onRefresh();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  return (
+    <div>
+      <div className="page-hdr">
+        <div>
+          <h1 className="page-title">Sites & Tag Allocation</h1>
+          <div className="page-sub">
+            Map each website, app, or client project to an activated AWS Cost Allocation Tag.
+          </div>
+        </div>
+      </div>
+
+      {error && <div className="banner-err">{error}</div>}
+
+      <div className="split-2">
+        <div className="sheet">
+          <div className="sheet-head">
+            <h2 className="sheet-title">Register a Site</h2>
+          </div>
+          <div className="sheet-body">
+            <form onSubmit={handleAdd}>
+              <div className="field">
+                <label htmlFor="site-name">Site or project name</label>
+                <input
+                  id="site-name"
+                  className="input"
+                  required
+                  placeholder="e.g. Marketing Website"
+                  value={form.name}
+                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="tag-key">Cloud tag key</label>
+                <input
+                  id="tag-key"
+                  className="input mono"
+                  required
+                  placeholder="Site"
+                  value={form.cloud_tag_key}
+                  onChange={(e) => setForm({ ...form, cloud_tag_key: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="tag-val">Cloud tag value</label>
+                <input
+                  id="tag-val"
+                  className="input mono"
+                  required
+                  placeholder="marketing"
+                  value={form.cloud_tag_value}
+                  onChange={(e) => setForm({ ...form, cloud_tag_value: e.target.value })}
+                />
+                <div className="field-hint">
+                  Remember to activate this tag key in AWS Billing &rarr; Cost allocation tags (takes up to 48h on AWS).
+                </div>
+              </div>
+              <button
+                type="submit"
+                className={`btn ${sentKey === 'site' ? 'btn-sent' : ''}`}
+                disabled={busy}
+              >
+                {busy ? 'Saving...' : sentKey === 'site' ? '✓ Site Added' : 'Add Site Mapping'}
+              </button>
+            </form>
+          </div>
+        </div>
+
+        <div className="sheet">
+          <div className="sheet-head">
+            <h2 className="sheet-title">Configured Sites ({costs?.sites?.length || 0})</h2>
+          </div>
+          {(costs?.sites || []).length === 0 ? (
+            <div className="sheet-body" style={{ color: 'var(--ink-3)' }}>
+              No sites registered yet. All imported AWS spend currently lands in Unallocated.
+            </div>
+          ) : (
+            <div className="table-scroll">
+              <table className="ledger-table">
+                <thead>
+                  <tr>
+                    <th>Site</th>
+                    <th>Tag Rule</th>
+                  <th className="num">MTD Spend</th>
+                  <th className="num">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(costs?.sites || []).map((s) => (
+                  <tr key={s.site_id}>
+                    <td>
+                      <strong>{s.name}</strong>
+                    </td>
+                    <td>
+                      <span className="tag">
+                        {s.cloud_tag_key}={s.cloud_tag_value}
+                      </span>
+                    </td>
+                    <td className="num">{fmtUSD2(s.cloud_cost)}</td>
+                    <td className="num">
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        onClick={() => handleRemove(s)}
+                      >
+                        Delete
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const PROVIDER_META = {
+  aws: {
+    label: 'AWS',
+    auth_type: 'iam_role',
+    secret_ref: 'env:AWS_STS_ASSUME_ROLE',
+    defaultInterval: 12,
+    grantNote: 'Scoped cross-account STS AssumeRole with read-only Cost Explorer access and External ID guard.',
+    steps: [
+      'In AWS Billing Console, enable Cost Explorer (leave paid hourly/resource boxes unchecked) and activate IAM Access to Billing under Account settings.',
+      'Under Billing -> Cost allocation tags, activate your tag key (e.g. Site or Project; AWS takes up to 48h on first activation).',
+      'In AWS IAM -> Roles -> Create role (Custom trust policy), attach managed policy AWSBillingReadOnlyAccess and require your External ID in the trust JSON below.',
+      'Keep your zero-privilege mic-sts-caller AWS keys in .env, then paste the Role ARN and External ID below.'
+    ],
+    envExample: 'AWS_ACCESS_KEY_ID=<mic-sts-caller-key>\nAWS_SECRET_ACCESS_KEY=<mic-sts-caller-secret>',
+    demoConfig: {
+      role_arn: 'arn:aws:iam::000000000000:role/demo-mic-readonly',
+      external_id: 'mic-local-demo',
+      tag_key: 'Site'
+    }
+  },
+  cpanel: {
+    label: 'cPanel',
+    auth_type: 'token',
+    secret_ref: 'env:CPANEL_API_TOKEN',
+    defaultInterval: 6,
+    grantNote: 'Connects to shared hosting cPanel UAPI (:2083) to pull live Disk Space (GB), Bandwidth (GB), and pro-rate your monthly hosting plan cost.',
+    steps: [
+      'Log into your shared hosting cPanel dashboard (usually https://yourdomain.com:2083 or via your host portal).',
+      'Open Security -> Manage API Tokens -> click Create, name the token MIC, and copy the generated token.',
+      'Open MIC .env and set CPANEL_API_TOKEN=<your_token> (Rule 7: raw tokens are never saved in PostgreSQL).',
+      'Enter your cPanel Host URL, cPanel Username, Monthly Plan Cost (USD), and optional Site Tag Value below, then click Save & Sync Now.'
+    ],
+    envExample: 'CPANEL_API_TOKEN=<your-cpanel-uapi-token>',
+    demoConfig: {
+      cpanel_host: 'https://demo-shared.example.com:2083',
+      cpanel_username: 'bisoyehost',
+      monthly_plan_usd: '12.00',
+      site_tag_value: 'marketing',
+      tag_key: 'Site'
+    }
+  },
+  vercel: {
+    label: 'Vercel',
+    auth_type: 'token',
+    secret_ref: 'env:VERCEL_API_TOKEN',
+    defaultInterval: 6,
+    grantNote: 'Imports Vercel FOCUS billing charges (Functions, Fast Data Transfer, Edge). Note: Vercel billing exports typically lag 24-26 hours.',
+    steps: [
+      'In Vercel Dashboard, open Account Settings -> Tokens -> Create Token (scope to your Team with Billing / Viewer access).',
+      'Save VERCEL_API_TOKEN=<your_token> inside MIC .env and reload mic-api.',
+      'Go to Vercel Team Settings -> General, copy your Team ID (starts with team_...), and paste it below.',
+      'Match project names or resource tags to your registered MIC site tag values for automatic per-site attribution.'
+    ],
+    envExample: 'VERCEL_API_TOKEN=<your-vercel-access-token>',
+    demoConfig: {
+      team_id: 'team_demo_mic',
+      tag_key: 'Site'
+    }
+  },
+  cloudflare: {
+    label: 'Cloudflare',
+    auth_type: 'token',
+    secret_ref: 'env:CLOUDFLARE_API_TOKEN',
+    defaultInterval: 6,
+    grantNote: 'Reads Cloudflare account billing history and subscriptions (Workers, R2, WAF, Pages) using a read-only API token.',
+    steps: [
+      'In Cloudflare Dashboard, go to My Profile -> API Tokens -> Create Token -> Create Custom Token.',
+      'Under Permissions, grant Account -> Billing -> Read only, then create and copy the token.',
+      'Save CLOUDFLARE_API_TOKEN=<your_token> in MIC .env.',
+      'Open any domain or Workers overview in Cloudflare, copy your 32-character Account ID from the right sidebar, and paste it below.'
+    ],
+    envExample: 'CLOUDFLARE_API_TOKEN=<your-cloudflare-billing-read-token>',
+    demoConfig: {
+      account_id: 'demo-cf-acct-01',
+      tag_key: 'Site'
+    }
+  },
+  gcp: {
+    label: 'GCP',
+    auth_type: 'export',
+    secret_ref: 'env:GCP_ACCESS_TOKEN',
+    defaultInterval: 6,
+    grantNote: 'Queries Google Cloud Billing BigQuery Standard Usage Export grouped by UTC day, service, and resource label.',
+    steps: [
+      'In Google Cloud Console -> Billing -> Billing export, enable Standard usage cost export to a BigQuery dataset.',
+      'Grant a service account Billing Account Viewer and BigQuery Data Viewer (read-only).',
+      'Set GCP_ACCESS_TOKEN=<oauth_bearer_token> in MIC .env.',
+      'Enter your GCP Project ID, BigQuery Dataset name, and Billing Export Table below (resource labels matching your Allocation Tag Key map automatically).'
+    ],
+    envExample: 'GCP_ACCESS_TOKEN=<gcp-readonly-oauth-token>',
+    demoConfig: {
+      project_id: 'demo-gcp-billing-01',
+      bigquery_dataset: 'billing_export',
+      billing_table: 'gcp_billing_export_v1',
+      tag_key: 'Site'
+    }
+  },
+  azure: {
+    label: 'Azure',
+    auth_type: 'oauth',
+    secret_ref: 'env:AZURE_CLIENT_SECRET',
+    defaultInterval: 6,
+    grantNote: 'Queries Microsoft Cost Management daily actual cost using an Entra ID app with Cost Management Reader role.',
+    steps: [
+      'In Azure Portal -> Microsoft Entra ID -> App registrations, register a read-only app and copy its Application (client) ID and Directory (tenant) ID.',
+      'Under Certificates & secrets, create a Client Secret and save AZURE_CLIENT_SECRET=<secret_value> in MIC .env.',
+      'Open Azure Subscriptions -> select your Subscription -> Access control (IAM) -> Add role assignment -> assign Cost Management Reader to your app.',
+      'Paste your Subscription ID, Tenant ID, and Client ID below.'
+    ],
+    envExample: 'AZURE_CLIENT_SECRET=<entra-app-client-secret>',
+    demoConfig: {
+      subscription_id: '00000000-0000-0000-0000-000000000001',
+      tenant_id: 'demo-tenant-id',
+      client_id: 'demo-client-id',
+      tag_key: 'Site'
+    }
+  }
+};
+
+function integrationSubtitle(intg) {
+  const c = intg.config || {};
+  switch (intg.provider) {
+    case 'aws':
+      return c.role_arn || 'AWS IAM Role';
+    case 'gcp':
+      return `${c.project_id || ''}.${c.bigquery_dataset || ''}.${c.billing_table || ''}`;
+    case 'azure':
+      return `Sub: ${c.subscription_id || ''}`;
+    case 'cloudflare':
+      return `Account: ${c.account_id || ''}`;
+    case 'vercel':
+      return `Team: ${c.team_id || ''}`;
+    case 'cpanel':
+      return `${c.cpanel_username || 'user'}@${c.cpanel_host || 'cpanel'}${c.monthly_plan_usd ? ` ($${c.monthly_plan_usd}/mo)` : ''}`;
+    default:
+      return intg.provider;
+  }
+}
+
+export function IntegrationsScreen({ integrations, onRefresh }) {
+  const [provider, setProvider] = useState('aws');
+  const [form, setForm] = useState({
+    role_arn: '',
+    external_id: '',
+    project_id: '',
+    bigquery_dataset: '',
+    billing_table: '',
+    subscription_id: '',
+    tenant_id: '',
+    client_id: '',
+    account_id: '',
+    team_id: '',
+    cpanel_host: '',
+    cpanel_username: '',
+    monthly_plan_usd: '',
+    site_tag_value: '',
+    tag_key: 'Site',
+    fx_rate_usd: '1',
+    sync_interval_hours: 12
+  });
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  const [showPolicyHelp, setShowPolicyHelp] = useState(true);
+
+  const meta = PROVIDER_META[provider];
+
+  function handleProviderSwitch(nextProv) {
+    setProvider(nextProv);
+    setError('');
+    setMessage('');
+    setForm((prev) => ({
+      ...prev,
+      sync_interval_hours: PROVIDER_META[nextProv].defaultInterval
+    }));
+  }
+
+  function fillDemo() {
+    setForm((prev) => ({
+      ...prev,
+      ...meta.demoConfig,
+      sync_interval_hours: meta.defaultInterval
+    }));
+  }
+
+  async function handleConnect(e) {
+    e.preventDefault();
+    if (busy) return;
+    setError('');
+    setMessage('');
+    setBusy('connect');
+    try {
+      let config = { tag_key: form.tag_key, fx_rate_usd: form.fx_rate_usd };
+      if (provider === 'aws') {
+        config = { role_arn: form.role_arn, external_id: form.external_id, tag_key: form.tag_key, fx_rate_usd: form.fx_rate_usd };
+      } else if (provider === 'gcp') {
+        config = { project_id: form.project_id, bigquery_dataset: form.bigquery_dataset, billing_table: form.billing_table, tag_key: form.tag_key, fx_rate_usd: form.fx_rate_usd };
+      } else if (provider === 'azure') {
+        config = { subscription_id: form.subscription_id, tenant_id: form.tenant_id, client_id: form.client_id, tag_key: form.tag_key, fx_rate_usd: form.fx_rate_usd };
+      } else if (provider === 'cloudflare') {
+        config = { account_id: form.account_id, tag_key: form.tag_key, fx_rate_usd: form.fx_rate_usd };
+      } else if (provider === 'vercel') {
+        config = { team_id: form.team_id, tag_key: form.tag_key, fx_rate_usd: form.fx_rate_usd };
+      } else if (provider === 'cpanel') {
+        config = {
+          cpanel_host: form.cpanel_host,
+          cpanel_username: form.cpanel_username,
+          monthly_plan_usd: form.monthly_plan_usd,
+          site_tag_value: form.site_tag_value,
+          tag_key: form.tag_key,
+          fx_rate_usd: form.fx_rate_usd
+        };
+      }
+
+      await api.connectProvider(provider, {
+        auth_type: meta.auth_type,
+        sync_interval_hours: Number(form.sync_interval_hours) || meta.defaultInterval,
+        secret_ref: meta.secret_ref,
+        config
+      });
+      setForm({
+        role_arn: '',
+        external_id: '',
+        project_id: '',
+        bigquery_dataset: '',
+        billing_table: '',
+        subscription_id: '',
+        tenant_id: '',
+        client_id: '',
+        account_id: '',
+        team_id: '',
+        cpanel_host: '',
+        cpanel_username: '',
+        monthly_plan_usd: '',
+        site_tag_value: '',
+        tag_key: 'Site',
+        fx_rate_usd: '1',
+        sync_interval_hours: meta.defaultInterval
+      });
+      setMessage(`${meta.label} read-only billing connection saved.`);
+      await onRefresh();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function handleSync(id) {
+    if (busy) return;
+    setError('');
+    setMessage('');
+    setBusy(`sync-${id}`);
+    try {
+      const res = await api.syncIntegration(id);
+      setMessage(
+        `Synced ${res.lines_upserted} ${String(res.provider || '').toUpperCase()} billing line(s) for ${res.period_start} to ${res.period_end} and captured ${res.snapshots_captured ?? 0} snapshot(s).`
+      );
+      await onRefresh();
+    } catch (err) {
+      setError(err.message);
+      await onRefresh().catch(() => {});
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function handleDelete(id) {
+    if (!window.confirm('Disconnect this cloud integration and delete its imported cost rows?')) {
+      return;
+    }
+    setError('');
+    try {
+      await api.deleteIntegration(id);
+      await onRefresh();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  return (
+    <div>
+      <div className="page-hdr">
+        <div>
+          <h1 className="page-title">Cloud &amp; Hosting Connections</h1>
+          <div className="page-sub">
+            Connect AWS, cPanel Shared Hosting, Vercel, Cloudflare, GCP, or Azure with step-by-step read-only instructions (Rule 7).
+          </div>
+        </div>
+        <button
+          type="button"
+          className="btn btn-outline btn-sm"
+          onClick={() => setShowPolicyHelp(!showPolicyHelp)}
+        >
+          {showPolicyHelp ? `Hide ${meta.label} Instructions` : `How to Link ${meta.label}`}
+        </button>
+      </div>
+
+      {error && <div className="banner-err">{error}</div>}
+      {message && <div className="banner-ok">{message}</div>}
+
+      <div style={{ marginBottom: 18 }}>
+        <SlidingTabs
+          value={provider}
+          onChange={handleProviderSwitch}
+          options={[
+            { value: 'aws', label: 'AWS' },
+            { value: 'cpanel', label: 'cPanel Space' },
+            { value: 'vercel', label: 'Vercel' },
+            { value: 'cloudflare', label: 'Cloudflare' },
+            { value: 'gcp', label: 'GCP' },
+            { value: 'azure', label: 'Azure' }
+          ]}
+        />
+      </div>
+
+      {showPolicyHelp && (
+        <div className="sheet" style={{ marginBottom: 20 }}>
+          <div className="sheet-head">
+            <h2 className="sheet-title">How to Link {meta.label} to MIC</h2>
+            <span className="tag mono">{meta.secret_ref}</span>
+          </div>
+          <div className="sheet-body">
+            <p style={{ marginTop: 0, marginBottom: 10, color: 'var(--ink-2)', fontSize: 13 }}>{meta.grantNote}</p>
+            <ol style={{ margin: '0 0 12px', paddingLeft: 20, display: 'grid', gap: 6, fontSize: 13, color: 'var(--ink)' }}>
+              {(meta.steps || []).map((st, idx) => (
+                <li key={idx}>{st}</li>
+              ))}
+            </ol>
+            {meta.envExample && (
+              <pre className="code-block" style={{ marginBottom: provider === 'aws' ? 10 : 0 }}>
+                {`# In MIC .env (gitignored — never stored in PostgreSQL):\n${meta.envExample}`}
+              </pre>
+            )}
+            {provider === 'aws' && (
+              <pre className="code-block">
+{`{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": { "AWS": "arn:aws:iam::<ACCOUNT_ID>:user/mic-sts-caller" },
+    "Action": "sts:AssumeRole",
+    "Condition": { "StringEquals": { "sts:ExternalId": "<YOUR_EXTERNAL_ID>" } }
+  }]
+}`}
+              </pre>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="split-2">
+        <div className="sheet">
+          <div className="sheet-head">
+            <h2 className="sheet-title">Connect {meta.label} Billing</h2>
+            <button type="button" className="btn btn-outline btn-sm" onClick={fillDemo}>
+              Fill Sandbox Demo
+            </button>
+          </div>
+          <div className="sheet-body">
+            <form onSubmit={handleConnect}>
+              {provider === 'aws' && (
+                <>
+                  <div className="field">
+                    <label htmlFor="aws-arn">Read-only IAM Role ARN</label>
+                    <div className="input-tick-wrap">
+                      <input
+                        id="aws-arn"
+                        className="input mono"
+                        required
+                        placeholder="arn:aws:iam::123456789012:role/mic-billing-readonly"
+                        value={form.role_arn}
+                        onChange={(e) => setForm({ ...form, role_arn: e.target.value })}
+                      />
+                      <ValidTick show={/^arn:aws:iam::\d{12}:role\/.+$/.test(form.role_arn.trim())} />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="aws-ext">External ID</label>
+                    <input
+                      id="aws-ext"
+                      className="input mono"
+                      required
+                      placeholder="mic-external-id"
+                      value={form.external_id}
+                      onChange={(e) => setForm({ ...form, external_id: e.target.value })}
+                    />
+                  </div>
+                </>
+              )}
+
+              {provider === 'gcp' && (
+                <>
+                  <div className="field">
+                    <label htmlFor="gcp-proj">GCP Project ID</label>
+                    <input
+                      id="gcp-proj"
+                      className="input mono"
+                      required
+                      placeholder="my-billing-project"
+                      value={form.project_id}
+                      onChange={(e) => setForm({ ...form, project_id: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-grid-2">
+                    <div className="field">
+                      <label htmlFor="gcp-ds">BigQuery Dataset</label>
+                      <input
+                        id="gcp-ds"
+                        className="input mono"
+                        required
+                        placeholder="billing_export"
+                        value={form.bigquery_dataset}
+                        onChange={(e) => setForm({ ...form, bigquery_dataset: e.target.value })}
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="gcp-tbl">Billing Export Table</label>
+                      <input
+                        id="gcp-tbl"
+                        className="input mono"
+                        required
+                        placeholder="gcp_billing_export_v1"
+                        value={form.billing_table}
+                        onChange={(e) => setForm({ ...form, billing_table: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {provider === 'azure' && (
+                <>
+                  <div className="field">
+                    <label htmlFor="az-sub">Azure Subscription ID</label>
+                    <input
+                      id="az-sub"
+                      className="input mono"
+                      required
+                      placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                      value={form.subscription_id}
+                      onChange={(e) => setForm({ ...form, subscription_id: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-grid-2">
+                    <div className="field">
+                      <label htmlFor="az-ten">Entra Tenant ID</label>
+                      <input
+                        id="az-ten"
+                        className="input mono"
+                        placeholder="tenant-uuid"
+                        value={form.tenant_id}
+                        onChange={(e) => setForm({ ...form, tenant_id: e.target.value })}
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="az-cli">App Client ID</label>
+                      <input
+                        id="az-cli"
+                        className="input mono"
+                        placeholder="client-uuid"
+                        value={form.client_id}
+                        onChange={(e) => setForm({ ...form, client_id: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {provider === 'cloudflare' && (
+                <div className="field">
+                  <label htmlFor="cf-acct">Cloudflare Account ID</label>
+                  <input
+                    id="cf-acct"
+                    className="input mono"
+                    required
+                    placeholder="32-char Cloudflare account ID"
+                    value={form.account_id}
+                    onChange={(e) => setForm({ ...form, account_id: e.target.value })}
+                  />
+                </div>
+              )}
+
+              {provider === 'vercel' && (
+                <div className="field">
+                  <label htmlFor="vc-team">Vercel Team ID</label>
+                  <input
+                    id="vc-team"
+                    className="input mono"
+                    required
+                    placeholder="team_xxxxxxxxxxxx"
+                    value={form.team_id}
+                    onChange={(e) => setForm({ ...form, team_id: e.target.value })}
+                  />
+                </div>
+              )}
+
+              {provider === 'cpanel' && (
+                <>
+                  <div className="field">
+                    <label htmlFor="cp-host">cPanel Host URL (:2083)</label>
+                    <input
+                      id="cp-host"
+                      className="input mono"
+                      required
+                      placeholder="https://yourdomain.com:2083"
+                      value={form.cpanel_host}
+                      onChange={(e) => setForm({ ...form, cpanel_host: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-grid-2">
+                    <div className="field">
+                      <label htmlFor="cp-user">cPanel Username</label>
+                      <input
+                        id="cp-user"
+                        className="input mono"
+                        required
+                        placeholder="e.g. bisoyehost"
+                        value={form.cpanel_username}
+                        onChange={(e) => setForm({ ...form, cpanel_username: e.target.value })}
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="cp-plan">Monthly Plan Cost (USD)</label>
+                      <input
+                        id="cp-plan"
+                        className="input mono"
+                        placeholder="e.g. 12.00"
+                        value={form.monthly_plan_usd}
+                        onChange={(e) => setForm({ ...form, monthly_plan_usd: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cp-tagval">Target Site Tag Value (optional)</label>
+                    <input
+                      id="cp-tagval"
+                      className="input mono"
+                      placeholder="Leave blank to split plan across all sites, or enter e.g. marketing"
+                      value={form.site_tag_value}
+                      onChange={(e) => setForm({ ...form, site_tag_value: e.target.value })}
+                    />
+                    <div className="field-hint">
+                      Sync pulls live cPanel Disk Space (<span className="mono">storage_snapshot</span> GB) &amp; Bandwidth (<span className="mono">bandwidth</span> GB) into Live Usage and pro-rates your monthly plan into the Daily Ledger.
+                    </div>
+                  </div>
+                </>
+              )}
+
+              <div className="form-grid-3">
+                <div className="field">
+                  <label htmlFor="prov-tag">Allocation Tag Key</label>
+                  <input
+                    id="prov-tag"
+                    className="input mono"
+                    placeholder="Site"
+                    value={form.tag_key}
+                    onChange={(e) => setForm({ ...form, tag_key: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="prov-int">Sync Cadence (h)</label>
+                  <input
+                    id="prov-int"
+                    className="input mono"
+                    type="number"
+                    min={1}
+                    max={168}
+                    value={form.sync_interval_hours}
+                    onChange={(e) => setForm({ ...form, sync_interval_hours: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="prov-fx">FX to USD</label>
+                  <input
+                    id="prov-fx"
+                    className="input mono"
+                    placeholder="1"
+                    value={form.fx_rate_usd}
+                    onChange={(e) => setForm({ ...form, fx_rate_usd: e.target.value })}
+                  />
+                </div>
+              </div>
+              <div className="field-hint" style={{ marginBottom: 12 }}>
+                Secret reference stored in DB: <span className="mono">{meta.secret_ref}</span> (Rule 7: raw tokens live only in <span className="mono">.env</span>).
+              </div>
+              <button type="submit" className="btn" disabled={busy === 'connect'}>
+                {busy === 'connect' ? 'Connecting...' : `Save ${meta.label} Connection`}
+              </button>
+            </form>
+          </div>
+        </div>
+
+        <div className="sheet">
+          <div className="sheet-head">
+            <h2 className="sheet-title">Connected Accounts ({integrations.length})</h2>
+          </div>
+          {integrations.length === 0 ? (
+            <div className="sheet-body" style={{ color: 'var(--ink-3)' }}>
+              No cloud integrations connected yet.
+            </div>
+          ) : (
+            <div className="table-scroll">
+              <table className="ledger-table">
+                <thead>
+                  <tr>
+                    <th>Provider &amp; Account</th>
+                    <th>Schedule</th>
+                    <th className="num">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {integrations.map((intg) => (
+                    <tr key={intg.id}>
+                      <td>
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginBottom: 4 }}>
+                          <span className="tag" style={{ fontWeight: 600 }}>
+                            {PROVIDER_META[intg.provider]?.label || String(intg.provider || '').toUpperCase()}
+                          </span>
+                          <span className={`tag ${intg.status === 'active' ? 'tag-ok' : 'tag-err'}`}>
+                            {intg.status}
+                          </span>
+                        </div>
+                        <div className="mono" style={{ fontSize: 12, wordBreak: 'break-all', fontWeight: 600 }}>
+                          {integrationSubtitle(intg)}
+                        </div>
+                        <div className="field-hint" style={{ marginTop: 4 }}>
+                          Last synced: {fmtTimestamp(intg.last_synced_at)}
+                        </div>
+                        {intg.last_error && (
+                          <div className="inline-err" style={{ marginTop: 6 }}>
+                            {intg.last_error}
+                          </div>
+                        )}
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap', fontSize: 12.5, color: 'var(--ink-2)' }}>
+                        Every {intg.sync_interval_hours}h
+                        <div className="field-hint">Tag: {intg.config?.tag_key || 'None'}</div>
+                      </td>
+                      <td className="num" style={{ whiteSpace: 'nowrap' }}>
+                        <div style={{ display: 'inline-flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={busy === `sync-${intg.id}`}
+                            onClick={() => handleSync(intg.id)}
+                          >
+                            {busy === `sync-${intg.id}` ? 'Syncing...' : 'Sync Now'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            onClick={() => handleDelete(intg.id)}
+                          >
+                            Disconnect
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function SettingsScreen({ user, costs, integrations, onUserUpdated, onAccountDeleted }) {
+  const [profile, setProfile] = useState({
+    name: user?.name || '',
+    raw_retention_days: user?.raw_retention_days || 90
+  });
+  const [passwords, setPasswords] = useState({ current_password: '', new_password: '' });
+  const [confirmDelete, setConfirmDelete] = useState('');
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+
+  async function saveProfile(e) {
+    e.preventDefault();
+    if (busy) return;
+    setError('');
+    setMessage('');
+    setBusy('profile');
+    try {
+      const updated = await api.updateAccount({
+        name: profile.name,
+        raw_retention_days: Number(profile.raw_retention_days) || 90
+      });
+      onUserUpdated(updated);
+      setMessage('Account preferences saved.');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function savePassword(e) {
+    e.preventDefault();
+    if (busy) return;
+    setError('');
+    setMessage('');
+    setBusy('pw');
+    try {
+      await api.changePassword(passwords);
+      setPasswords({ current_password: '', new_password: '' });
+      setMessage('Password updated and other sessions revoked.');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  function exportJSON() {
+    const payload = {
+      exported_at: new Date().toISOString(),
+      account: user,
+      integrations,
+      month_to_date_costs: costs
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `mic-export-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleDeleteAccount(e) {
+    e.preventDefault();
+    if (confirmDelete.trim().toLowerCase() !== user.email.toLowerCase()) {
+      setError('Type your exact account email to confirm permanent deletion.');
+      return;
+    }
+    setBusy('delete');
+    setError('');
+    try {
+      await api.deleteAccount();
+      onAccountDeleted();
+    } catch (err) {
+      setError(err.message);
+      setBusy('');
+    }
+  }
+
+  return (
+    <div>
+      <div className="page-hdr">
+        <div>
+          <h1 className="page-title">Account & Data Settings</h1>
+          <div className="page-sub">
+            Manage profile details, raw event retention policy, JSON export, and permanent account deletion.
+          </div>
+        </div>
+        <button type="button" className="btn btn-outline btn-sm" onClick={exportJSON}>
+          Export Ledger JSON
+        </button>
+      </div>
+
+      {error && <div className="banner-err">{error}</div>}
+      {message && <div className="banner-ok">{message}</div>}
+
+      <div className="split-2" style={{ marginBottom: 22 }}>
+        <div className="sheet">
+          <div className="sheet-head">
+            <h2 className="sheet-title">Profile & Retention</h2>
+          </div>
+          <div className="sheet-body">
+            <form onSubmit={saveProfile}>
+              <div className="field">
+                <label htmlFor="set-email">Account email</label>
+                <input id="set-email" className="input mono" value={user.email} disabled />
+              </div>
+              <div className="field">
+                <label htmlFor="set-name">Display name</label>
+                <input
+                  id="set-name"
+                  className="input"
+                  value={profile.name}
+                  onChange={(e) => setProfile({ ...profile, name: e.target.value })}
+                  placeholder="Bisoye's Studio"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="set-ret">Raw event retention after rollup (days)</label>
+                <input
+                  id="set-ret"
+                  className="input mono"
+                  type="number"
+                  min={7}
+                  max={3650}
+                  value={profile.raw_retention_days}
+                  onChange={(e) => setProfile({ ...profile, raw_retention_days: e.target.value })}
+                />
+                <div className="field-hint">
+                  v4 Master Spec default is 90 days after hourly rollup completion.
+                </div>
+              </div>
+              <button type="submit" className="btn" disabled={busy === 'profile'}>
+                {busy === 'profile' ? 'Saving...' : 'Save Preferences'}
+              </button>
+            </form>
+          </div>
+        </div>
+
+        <div className="sheet">
+          <div className="sheet-head">
+            <h2 className="sheet-title">Change Password</h2>
+          </div>
+          <div className="sheet-body">
+            <form onSubmit={savePassword}>
+              <div className="field">
+                <label htmlFor="pw-cur">Current password</label>
+                <PasswordInput
+                  id="pw-cur"
+                  autoComplete="current-password"
+                  minLength={1}
+                  value={passwords.current_password}
+                  onChange={(e) => setPasswords({ ...passwords, current_password: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="pw-new">New password (min 8 chars)</label>
+                <PasswordInput
+                  id="pw-new"
+                  autoComplete="new-password"
+                  value={passwords.new_password}
+                  onChange={(e) => setPasswords({ ...passwords, new_password: e.target.value })}
+                />
+              </div>
+              <button type="submit" className="btn btn-outline" disabled={busy === 'pw'}>
+                {busy === 'pw' ? 'Updating...' : 'Update Password'}
+              </button>
+            </form>
+          </div>
+        </div>
+      </div>
+
+      <div className="sheet" style={{ borderColor: 'var(--err)' }}>
+        <div className="sheet-head">
+          <h2 className="sheet-title" style={{ color: 'var(--err)' }}>Delete Account & All Stored Data</h2>
+        </div>
+        <div className="sheet-body">
+          <p style={{ marginTop: 0, color: 'var(--ink-2)', fontSize: 13.5 }}>
+            Permanently deletes your MIC login, active sessions, site tag rules, cloud role references, and all imported cost records from PostgreSQL. Your actual AWS account is never touched.
+          </p>
+          <form onSubmit={handleDeleteAccount} style={{ maxWidth: 420 }}>
+            <div className="field">
+              <label htmlFor="del-confirm">
+                Type <span className="mono">{user.email}</span> to confirm deletion
+              </label>
+              <input
+                id="del-confirm"
+                className="input mono"
+                placeholder={user.email}
+                value={confirmDelete}
+                onChange={(e) => setConfirmDelete(e.target.value)}
+              />
+            </div>
+            <button type="submit" className="btn btn-danger" disabled={busy === 'delete'}>
+              {busy === 'delete' ? 'Deleting...' : 'Permanently Delete Account'}
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+}

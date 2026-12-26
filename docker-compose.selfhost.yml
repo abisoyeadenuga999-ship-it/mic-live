@@ -1,0 +1,57 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mic-selfhost-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mic}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mic_selfhost_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-mic}
+    volumes:
+      - mic_selfhost_pgdata:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mic} -d ${POSTGRES_DB:-mic}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  mic:
+    build:
+      context: .
+      dockerfile: Dockerfile.selfhost
+    container_name: mic-selfhost-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: "8080"
+      STATIC_DIR: "/app/web"
+      DATABASE_URL: postgres://${POSTGRES_USER:-mic}:${POSTGRES_PASSWORD:-mic_selfhost_change_me}@postgres:5432/${POSTGRES_DB:-mic}?sslmode=disable
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      MIC_DEMO_COST_EXPLORER: ${MIC_DEMO_COST_EXPLORER:-false}
+      BREVO_API_KEY: ${BREVO_API_KEY:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      OTP_FROM_EMAIL: ${OTP_FROM_EMAIL:-}
+      OTP_FROM_NAME: ${OTP_FROM_NAME:-Myincurredcost}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      CPANEL_API_TOKEN: ${CPANEL_API_TOKEN:-}
+      VERCEL_API_TOKEN: ${VERCEL_API_TOKEN:-}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+      GCP_ACCESS_TOKEN: ${GCP_ACCESS_TOKEN:-}
+      AZURE_CLIENT_SECRET: ${AZURE_CLIENT_SECRET:-}
+      MIC_WEBHOOK_SECRET: ${MIC_WEBHOOK_SECRET:-}
+    ports:
+      - "${MIC_SELFHOST_PORT:-8090}:8080"
+
+volumes:
+  mic_selfhost_pgdata:
