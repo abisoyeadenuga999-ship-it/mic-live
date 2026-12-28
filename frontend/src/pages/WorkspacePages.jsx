@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { PasswordInput } from './PublicPages';
 import { CountUp, ShimmerRows, SlidingTabs, ValidTick, useSentState } from '../components/MicroUI';
+import { AreaLineChart } from '../components/TrendCharts';
 
 const fmtUSD2 = (v) => `$${Number(v || 0).toFixed(2)}`;
 const fmtUSD4 = (v) => `$${Number(v || 0).toFixed(4)}`;
@@ -35,6 +36,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
   const activeClouds = integrations.filter((i) => i.status === 'active');
   const syncTargets = activeClouds.length > 0 ? activeClouds : integrations.slice(0, 1);
   const recentDays = (daily?.days || []).slice(0, 6);
+  const dailyTrendSeries = [...(daily?.days || [])].reverse();
   const [syncErr, setSyncErr] = useState('');
 
   function toggleRow(key) {
@@ -141,6 +143,31 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
           <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/app/crosscheck')}>
             Review Cross-Check &rarr;
           </button>
+        </div>
+      )}
+
+      {dailyTrendSeries.length > 1 && (
+        <div className="sheet" style={{ marginBottom: 22 }}>
+          <div className="sheet-head">
+            <div>
+              <h2 className="sheet-title">Daily Spend Movement (MTD)</h2>
+              <div className="field-hint">
+                See spend rising or dropping day-by-day across connected providers.
+              </div>
+            </div>
+            <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/app/trends')}>
+              Full Graphs &amp; Drivers &rarr;
+            </button>
+          </div>
+          <AreaLineChart
+            data={dailyTrendSeries}
+            valueKey="total_usd"
+            labelKey="date_utc"
+            formatValue={(v) => `$${Number(v).toFixed(2)}`}
+            strokeColor="var(--ink)"
+            fillColor="var(--ink)"
+            height={175}
+          />
         </div>
       )}
 

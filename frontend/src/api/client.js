@@ -215,6 +215,15 @@ export const api = {
   sendTestVisit: (payload) =>
     request('/api/visitors/test', { method: 'POST', body: JSON.stringify(payload) }),
 
+  // Ps6 #3 & #4: Auto Cost-Saving Suggestions & Rising/Dropping Trend Graphs
+  getSavings: () => request('/api/savings'),
+  getTrends: ({ days = 30, siteId = '' } = {}) => {
+    const params = new URLSearchParams();
+    if (days) params.set('days', String(days));
+    if (siteId) params.set('site_id', siteId);
+    return request(`/api/trends?${params.toString()}`);
+  },
+
   sendEventWithKey: async (siteKey, payload) => {
     let res;
     try {

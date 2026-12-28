@@ -25,6 +25,8 @@ import { CrossCheckScreen } from './pages/Phase4Pages';
 import { RankingAndAlertsScreen } from './pages/Phase5Pages';
 import { VisitorsScreen } from './pages/VisitorsPage';
 import { AdminConsoleScreen } from './pages/AdminPage';
+import { SavingsScreen } from './pages/SavingsPage';
+import { TrendsScreen } from './pages/TrendsPage';
 import { ShimmerRows } from './components/MicroUI';
 
 const PAGE_TITLES = {
@@ -35,6 +37,8 @@ const PAGE_TITLES = {
   '/privacy': 'Privacy Policy | MIC',
   '/terms': 'Terms of Service | MIC',
   '/app': 'Overview | MIC',
+  '/app/trends': 'Trends & Graphs | MIC',
+  '/app/savings': 'Savings Tips | MIC',
   '/app/ledger': 'Daily Ledger | MIC',
   '/app/usage': 'Live Usage | MIC',
   '/app/visitors': 'Live Visitors | MIC',
@@ -63,6 +67,7 @@ export default function App() {
   const [crosscheck, setCrosscheck] = useState(null);
   const [unackedAlerts, setUnackedAlerts] = useState(0);
   const [activeVisitorsNow, setActiveVisitorsNow] = useState(0);
+  const [savingsCount, setSavingsCount] = useState(0);
   const [lastRawKey, setLastRawKey] = useState('');
   const [quickSyncing, setQuickSyncing] = useState(false);
 
@@ -119,7 +124,7 @@ export default function App() {
 
   const refreshWorkspace = useCallback(async () => {
     try {
-      const [c, d, s, i, k, cc, al, vis] = await Promise.all([
+      const [c, d, s, i, k, cc, al, vis, sav] = await Promise.all([
         api.getCurrentCosts(),
         api.getDailyCosts(),
         api.listSites(),
@@ -127,7 +132,8 @@ export default function App() {
         api.listKeys(),
         api.getCrossCheck().catch(() => null),
         api.listBudgetAlerts().catch(() => null),
-        api.getVisitors().catch(() => null)
+        api.getVisitors().catch(() => null),
+        api.getSavings().catch(() => null)
       ]);
       setCosts(c);
       setDaily(d);
@@ -137,6 +143,7 @@ export default function App() {
       if (cc) setCrosscheck(cc);
       if (al) setUnackedAlerts(Number(al.unacknowledged_count || 0));
       if (vis) setActiveVisitorsNow(Number(vis.summary?.active_now || 0));
+      if (sav) setSavingsCount(Number(sav.summary?.recommendation_count || 0));
     } catch {
       // Quiet background guard so transient reload hiccups never flash raw errors
     }
@@ -231,6 +238,8 @@ export default function App() {
     const mismatchCount = Number(crosscheck?.mismatch_count || 0);
     const navItems = [
       { to: '/app', label: 'Overview' },
+      { to: '/app/trends', label: 'Trends & Graphs' },
+      { to: '/app/savings', label: 'Savings Tips', count: savingsCount, live: savingsCount > 0 },
       { to: '/app/ledger', label: 'Daily Ledger', count: daily?.days?.length || 0 },
       { to: '/app/usage', label: 'Live Usage' },
       { to: '/app/visitors', label: 'Live Visitors', count: activeVisitorsNow, live: activeVisitorsNow > 0 },
@@ -405,7 +414,11 @@ export default function App() {
         </aside>
 
         <main className="workspace-main">
-          {path === '/app/ledger' ? (
+          {path === '/app/trends' ? (
+            <TrendsScreen sites={sites} />
+          ) : path === '/app/savings' ? (
+            <SavingsScreen navigate={navigate} />
+          ) : path === '/app/ledger' ? (
             <DailyLedgerScreen sites={sites} />
           ) : path === '/app/usage' ? (
             <LiveUsageScreen
