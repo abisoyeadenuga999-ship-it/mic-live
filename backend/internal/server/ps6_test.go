@@ -487,3 +487,70 @@ func TestWasteDetectorAndFreeTeaserPaywall(t *testing.T) {
 		t.Fatalf("expected Ask MIC waste reply to mention locked Free teaser count, got: %q", reply.Answer)
 	}
 }
+
+func TestUptimeMonitorValidationAndProbeClassification(t *testing.T) {
+	// Public domain without scheme normalizes to https://
+	got, err := validateUptimeTargetURL("myshop.example.com/health")
+	if err != nil || got != "https://myshop.example.com/health" {
+		t.Fatalf("validateUptimeTargetURL normalized = (%q, %v), want https://myshop.example.com/health", got, err)
+	}
+
+	// SSRF / local / private targets must be rejected
+	for _, bad := range []string{
+		"",
+		"localhost:8080",
+		"http://127.0.0.1/health",
+		"https://169.254.169.254/latest/meta-data",
+		"https://10.0.0.5",
+		"https://192.168.1.1",
+		"https://user:pass@example.com",
+		"ftp://example.com",
+	} {
+		if u, err := validateUptimeTargetURL(bad); err == nil {
+			t.Fatalf("expected %q to be blocked, got %q", bad, u)
+		}
+	}
+
+	// HTTP probe status classification
+	if r := classifyHTTPProbeResult(200, 120, nil); !r.Up {
+		t.Fatalf("expected 200 to be UP")
+	}
+	if r := classifyHTTPProbeResult(301, 80, nil); !r.Up {
+		t.Fatalf("expected 301 redirect to be UP")
+	}
+	r502 := classifyHTTPProbeResult(502, 410, nil)
+	if r502.Up || !strings.Contains(r502.Cause, "502") {
+		t.Fatalf("expected 502 to be DOWN with 502 cause, got %+v", r502)
+	}
+
+	// SSL days remaining & outage duration formatting
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	exp := now.Add(10 * 24 * time.Hour)
+	if d, ok := sslDaysRemaining(&exp, now); !ok || d != 10 {
+		t.Fatalf("sslDaysRemaining = (%d, %v), want (10, true)", d, ok)
+	}
+	if got := formatOutageDuration(255); got != "4m 15s" {
+		t.Fatalf("formatOutageDuration(255) = %q, want 4m 15s", got)
+	}
+
+	// Plan limits & Ask MIC outage intent
+	freeLim := limitsForPlan("free")
+	proLim := limitsForPlan("pro")
+	if freeLim.MaxUptimeMonitors != 2 || freeLim.MinUptimeIntervalMin != 15 || freeLim.SSLExpiryAlerts {
+		t.Fatalf("unexpected free uptime limits: %+v", freeLim)
+	}
+	if proLim.MaxUptimeMonitors != -1 || proLim.MinUptimeIntervalMin != 3 || !proLim.SSLExpiryAlerts {
+		t.Fatalf("unexpected pro uptime limits: %+v", proLim)
+	}
+
+	snap := assistantSnapshot{
+		UptimeTotal:   2,
+		UptimeUp:      1,
+		UptimeDown:    1,
+		DownSiteNames: []string{"Client Portal"},
+	}
+	ans := answerAssistantQuestion("Are any of my websites down right now?", snap)
+	if !strings.Contains(ans.Answer, "1 of 2") || !strings.Contains(ans.Answer, "Client Portal") {
+		t.Fatalf("unexpected Ask MIC uptime reply: %q", ans.Answer)
+	}
+}

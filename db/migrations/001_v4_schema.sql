@@ -462,3 +462,36 @@ CREATE TABLE IF NOT EXISTS circuit_breaker_events (
     triggered_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_cb_events_user ON circuit_breaker_events(user_id, triggered_at DESC);
+
+-- 20. Website Uptime, Outage Recovery & SSL Expiry Monitor (Ps6 #8 / Ps-8: Neon-friendly incident-only DB writes)
+CREATE TABLE IF NOT EXISTS uptime_monitors (
+    id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id           uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    site_id           uuid REFERENCES sites(id) ON DELETE SET NULL,
+    name              text NOT NULL,
+    target_url        text NOT NULL,
+    interval_minutes  integer NOT NULL DEFAULT 15 CHECK (interval_minutes >= 3 AND interval_minutes <= 1440),
+    enabled           boolean NOT NULL DEFAULT true,
+    current_status    text NOT NULL DEFAULT 'unknown' CHECK (current_status IN ('unknown', 'up', 'down')),
+    last_status_code  integer NOT NULL DEFAULT 0,
+    last_latency_ms   integer NOT NULL DEFAULT 0,
+    last_error        text NOT NULL DEFAULT '',
+    ssl_expires_at    timestamptz,
+    last_checked_at   timestamptz,
+    last_changed_at   timestamptz,
+    created_at        timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_uptime_monitors_user ON uptime_monitors(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS uptime_incidents (
+    id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    monitor_id       uuid NOT NULL REFERENCES uptime_monitors(id) ON DELETE CASCADE,
+    user_id          uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    started_at       timestamptz NOT NULL DEFAULT now(),
+    resolved_at      timestamptz,
+    cause            text NOT NULL,
+    status_code      integer NOT NULL DEFAULT 0,
+    duration_seconds integer NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_uptime_incidents_user ON uptime_incidents(user_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_uptime_incidents_open ON uptime_incidents(monitor_id) WHERE resolved_at IS NULL;

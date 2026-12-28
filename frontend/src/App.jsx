@@ -26,6 +26,7 @@ import { RatesAndMarginsScreen } from './pages/Phase3Pages';
 import { CrossCheckScreen } from './pages/Phase4Pages';
 import { RankingAndAlertsScreen } from './pages/Phase5Pages';
 import { VisitorsScreen } from './pages/VisitorsPage';
+import { UptimeScreen } from './pages/UptimePage';
 import { AdminConsoleScreen } from './pages/AdminPage';
 import { SavingsScreen } from './pages/SavingsPage';
 import { TrendsScreen } from './pages/TrendsPage';
@@ -48,6 +49,7 @@ const PAGE_TITLES = {
   '/app/ledger': 'Daily Ledger | MIC',
   '/app/usage': 'Live Usage | MIC',
   '/app/visitors': 'Live Visitors | MIC',
+  '/app/uptime': 'Uptime & SSL | MIC',
   '/app/rates': 'Rates & Margins | MIC',
   '/app/crosscheck': 'Cross-Check | MIC',
   '/app/ranking': 'Ranking & Alerts | MIC',
@@ -74,6 +76,7 @@ export default function App() {
   const [crosscheck, setCrosscheck] = useState(null);
   const [unackedAlerts, setUnackedAlerts] = useState(0);
   const [activeVisitorsNow, setActiveVisitorsNow] = useState(0);
+  const [uptimeCounts, setUptimeCounts] = useState({ total: 0, down: 0 });
   const [savingsCount, setSavingsCount] = useState(0);
   const [lastRawKey, setLastRawKey] = useState('');
   const [quickSyncing, setQuickSyncing] = useState(false);
@@ -140,7 +143,7 @@ export default function App() {
 
   const refreshWorkspace = useCallback(async () => {
     try {
-      const [c, d, s, i, k, cc, al, vis, sav] = await Promise.all([
+      const [c, d, s, i, k, cc, al, vis, sav, up] = await Promise.all([
         api.getCurrentCosts(),
         api.getDailyCosts(),
         api.listSites(),
@@ -149,7 +152,8 @@ export default function App() {
         api.getCrossCheck().catch(() => null),
         api.listBudgetAlerts().catch(() => null),
         api.getVisitors().catch(() => null),
-        api.getSavings().catch(() => null)
+        api.getSavings().catch(() => null),
+        api.getUptime().catch(() => null)
       ]);
       setCosts(c);
       setDaily(d);
@@ -160,6 +164,12 @@ export default function App() {
       if (al) setUnackedAlerts(Number(al.unacknowledged_count || 0));
       if (vis) setActiveVisitorsNow(Number(vis.summary?.active_now || 0));
       if (sav) setSavingsCount(Number(sav.summary?.recommendation_count || 0));
+      if (up) {
+        setUptimeCounts({
+          total: Number(up.summary?.total_monitors || 0),
+          down: Number(up.summary?.down_count || 0)
+        });
+      }
     } catch {
       // Quiet background guard so transient reload hiccups never flash raw errors
     }
@@ -259,6 +269,13 @@ export default function App() {
       { to: '/app/ledger', label: 'Daily Ledger', count: daily?.days?.length || 0 },
       { to: '/app/usage', label: 'Live Usage' },
       { to: '/app/visitors', label: 'Live Visitors', count: activeVisitorsNow, live: activeVisitorsNow > 0 },
+      {
+        to: '/app/uptime',
+        label: 'Uptime & SSL',
+        count: uptimeCounts.down > 0 ? uptimeCounts.down : uptimeCounts.total,
+        alert: uptimeCounts.down > 0,
+        live: uptimeCounts.down === 0 && uptimeCounts.total > 0
+      },
       { to: '/app/rates', label: 'Rates & Margins' },
       { to: '/app/crosscheck', label: 'Cross-Check', count: mismatchCount, alert: mismatchCount > 0 },
       { to: '/app/ranking', label: 'Ranking & Alerts', count: unackedAlerts, alert: unackedAlerts > 0 },
@@ -459,6 +476,8 @@ export default function App() {
             />
           ) : path === '/app/visitors' ? (
             <VisitorsScreen sites={sites} navigate={navigate} />
+          ) : path === '/app/uptime' ? (
+            <UptimeScreen sites={sites} navigate={navigate} onRefreshWorkspace={refreshWorkspace} />
           ) : path === '/app/rates' ? (
             <RatesAndMarginsScreen sites={sites} />
           ) : path === '/app/crosscheck' ? (

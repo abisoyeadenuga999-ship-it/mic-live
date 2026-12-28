@@ -59,6 +59,10 @@ type assistantSnapshot struct {
 	AnnualSavings    *big.Rat
 	CheapestPlatform platformEstimate
 	Waste            wasteReport
+	UptimeTotal      int
+	UptimeUp         int
+	UptimeDown       int
+	DownSiteNames    []string
 }
 
 func answerAssistantQuestion(question string, snap assistantSnapshot) assistantReply {
@@ -71,6 +75,44 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 			}
 		}
 		return false
+	}
+
+	// 0a. Ps-8 Website Uptime / Outage / SSL intent
+	if hasAny("down", "uptime", "outage", "offline", "502", "unreachable", "ssl", "certificate") && !hasAny("downsize", "downgrade", "dropping", "drop") {
+		if snap.UptimeTotal == 0 {
+			return assistantReply{
+				Answer: "You have 0 website uptime monitors configured right now. Add your domain under Uptime & SSL to get instant DOWN & RECOVERED alerts (with 2-check confirmation) plus SSL certificate expiry warnings.",
+				Highlights: []assistantHighlight{
+					{Label: "Monitors", Value: "0 configured"},
+				},
+				QuickLinks: []assistantLink{
+					{Label: "Add Website Monitor", To: "/app/uptime"},
+				},
+				FollowUps: []string{
+					"What am I paying for that I don't need?",
+					"Give me a monthly summary",
+				},
+			}
+		}
+		ans := fmt.Sprintf("All %d monitored website(s) are currently UP and responding normally.", snap.UptimeUp)
+		if snap.UptimeDown > 0 {
+			ans = fmt.Sprintf("Alert: %d of %d monitored website(s) are currently DOWN (%s).", snap.UptimeDown, snap.UptimeTotal, strings.Join(snap.DownSiteNames, ", "))
+		}
+		return assistantReply{
+			Answer: ans,
+			Highlights: []assistantHighlight{
+				{Label: "Sites UP", Value: fmt.Sprintf("%d", snap.UptimeUp)},
+				{Label: "Sites DOWN", Value: fmt.Sprintf("%d", snap.UptimeDown)},
+			},
+			QuickLinks: []assistantLink{
+				{Label: "Open Uptime & SSL", To: "/app/uptime"},
+				{Label: "Proactive Alert Channels", To: "/app/ranking"},
+			},
+			FollowUps: []string{
+				"Give me a monthly summary",
+				"How many visitors are active right now?",
+			},
+		}
 	}
 
 	// 0. Ps-7 Unused / Unneeded Cost Detector intent
@@ -598,6 +640,21 @@ func (s *Server) handleAssistantAsk(w http.ResponseWriter, r *http.Request) {
 	if wRep, wErr := s.computeWasteReport(r.Context(), userID, planLim.WasteDetectorFull); wErr == nil {
 		snap.Waste = wRep
 	}
+
+	s.ensureUptimeCacheLoaded(r.Context())
+	s.uptimeMu.Lock()
+	for _, m := range s.uptimeCache {
+		if m.UserID == userID && m.Enabled {
+			snap.UptimeTotal++
+			if m.Status == "down" {
+				snap.UptimeDown++
+				snap.DownSiteNames = append(snap.DownSiteNames, m.Name)
+			} else if m.Status == "up" {
+				snap.UptimeUp++
+			}
+		}
+	}
+	s.uptimeMu.Unlock()
 
 	reply := answerAssistantQuestion(q, snap)
 	writeJSON(w, http.StatusOK, reply)

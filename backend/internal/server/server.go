@@ -51,6 +51,10 @@ type Server struct {
 	rlMu       sync.Mutex
 	rlState    map[string]rateBucket
 	loginFails map[string]rateBucket
+
+	uptimeMu           sync.Mutex
+	uptimeCache        map[string]*uptimeLiveEntry
+	uptimeBootstrapped bool
 }
 
 func New(db *sql.DB, frontendOrigin string) *Server {
@@ -69,14 +73,17 @@ func New(db *sql.DB, frontendOrigin string) *Server {
 		mux:               http.NewServeMux(),
 		rlState:           make(map[string]rateBucket),
 		loginFails:        make(map[string]rateBucket),
+		uptimeCache:       make(map[string]*uptimeLiveEntry),
 	}
 	s.registerRoutes()
 	s.registerStaticSPA()
 	return s
 }
 
-// StartMaintenance periodically evicts expired rate-limit and login-lockout entries (TB-1).
+// StartMaintenance periodically evicts expired rate-limit entries (TB-1) and runs Neon-friendly website uptime checks (Ps-8).
 func (s *Server) StartMaintenance(ctx context.Context) {
+	go s.runUptimeTicker(ctx)
+
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
 
@@ -379,11 +386,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/visitors", s.requireUser(s.handleGetVisitors))
 	s.mux.HandleFunc("POST /api/visitors/test", s.requireUser(s.handleTestVisitorPing))
 
-	// Ps6 #3, #4, #5 & #7: Savings Suggestions, Trend Graphs, In-App Ledger Assistant & Unused Cost Detector
+	// Ps6 #3, #4, #5, #7 & #8: Savings, Waste Detector, Trend Graphs, Ledger Assistant & Website Uptime/SSL Monitor
 	s.mux.HandleFunc("GET /api/savings", s.requireUser(s.handleGetSavings))
 	s.mux.HandleFunc("GET /api/waste", s.requireUser(s.handleGetWaste))
 	s.mux.HandleFunc("GET /api/trends", s.requireUser(s.handleGetTrends))
 	s.mux.HandleFunc("POST /api/assistant/ask", s.requireUser(s.handleAssistantAsk))
+	s.mux.HandleFunc("GET /api/uptime", s.requireUser(s.handleGetUptime))
+	s.mux.HandleFunc("POST /api/uptime", s.requireUser(s.handleCreateUptimeMonitor))
+	s.mux.HandleFunc("POST /api/uptime/{id}/check", s.requireUser(s.handleCheckUptimeMonitorNow))
+	s.mux.HandleFunc("PATCH /api/uptime/{id}", s.requireUser(s.handleUpdateUptimeMonitor))
+	s.mux.HandleFunc("DELETE /api/uptime/{id}", s.requireUser(s.handleDeleteUptimeMonitor))
 
 	// AI-7, AI-8 & AI-9: Multi-Currency FX, Proactive Spike/Digest Alerts & Freemium Plan Engine + Signed Payment Webhooks
 	s.mux.HandleFunc("GET /api/currency/rates", s.handleCurrencyRates)

@@ -18,50 +18,62 @@ import (
 )
 
 type PlanLimits struct {
-	MaxSites           int  `json:"max_sites"`            // -1 = unlimited
-	MaxIntegrations    int  `json:"max_integrations"`     // -1 = unlimited
-	MaxTrendDays       int  `json:"max_trend_days"`       // 14 or 90
-	MaxMonthlyVisitors int  `json:"max_monthly_visitors"` // -1 = unlimited
-	CustomFXEnabled    bool `json:"custom_fx_enabled"`
-	WasteDetectorFull  bool `json:"waste_detector_full"`  // Ps-7: Free gets teaser (top 1); Pro/Agency get full line-item detector
-	WhiteLabelReports  bool `json:"white_label_reports"`
-	AICircuitBreakers  bool `json:"ai_circuit_breakers"`
+	MaxSites             int  `json:"max_sites"`               // -1 = unlimited
+	MaxIntegrations      int  `json:"max_integrations"`        // -1 = unlimited
+	MaxTrendDays         int  `json:"max_trend_days"`          // 14 or 90
+	MaxMonthlyVisitors   int  `json:"max_monthly_visitors"`    // -1 = unlimited
+	MaxUptimeMonitors    int  `json:"max_uptime_monitors"`     // 2 on Free, -1 unlimited on Pro/Agency
+	MinUptimeIntervalMin int  `json:"min_uptime_interval_min"` // 15m on Free, 3m on Pro/Agency
+	SSLExpiryAlerts      bool `json:"ssl_expiry_alerts"`       // Pro/Agency
+	CustomFXEnabled      bool `json:"custom_fx_enabled"`
+	WasteDetectorFull    bool `json:"waste_detector_full"` // Ps-7: Free gets teaser (top 1); Pro/Agency get full line-item detector
+	WhiteLabelReports    bool `json:"white_label_reports"`
+	AICircuitBreakers    bool `json:"ai_circuit_breakers"`
 }
 
 func limitsForPlan(plan string) PlanLimits {
 	switch strings.ToLower(strings.TrimSpace(plan)) {
 	case "agency":
 		return PlanLimits{
-			MaxSites:           -1,
-			MaxIntegrations:    -1,
-			MaxTrendDays:       90,
-			MaxMonthlyVisitors: -1,
-			CustomFXEnabled:    true,
-			WasteDetectorFull:  true,
-			WhiteLabelReports:  true,
-			AICircuitBreakers:  true,
+			MaxSites:             -1,
+			MaxIntegrations:      -1,
+			MaxTrendDays:         90,
+			MaxMonthlyVisitors:   -1,
+			MaxUptimeMonitors:    -1,
+			MinUptimeIntervalMin: 3,
+			SSLExpiryAlerts:      true,
+			CustomFXEnabled:      true,
+			WasteDetectorFull:    true,
+			WhiteLabelReports:    true,
+			AICircuitBreakers:    true,
 		}
 	case "pro":
 		return PlanLimits{
-			MaxSites:           -1,
-			MaxIntegrations:    -1,
-			MaxTrendDays:       90,
-			MaxMonthlyVisitors: 250000,
-			CustomFXEnabled:    true,
-			WasteDetectorFull:  true,
-			WhiteLabelReports:  false,
-			AICircuitBreakers:  false,
+			MaxSites:             -1,
+			MaxIntegrations:      -1,
+			MaxTrendDays:         90,
+			MaxMonthlyVisitors:   250000,
+			MaxUptimeMonitors:    -1,
+			MinUptimeIntervalMin: 3,
+			SSLExpiryAlerts:      true,
+			CustomFXEnabled:      true,
+			WasteDetectorFull:    true,
+			WhiteLabelReports:    false,
+			AICircuitBreakers:    false,
 		}
 	default: // "free"
 		return PlanLimits{
-			MaxSites:           2,
-			MaxIntegrations:    1,
-			MaxTrendDays:       14,
-			MaxMonthlyVisitors: 5000,
-			CustomFXEnabled:    false,
-			WasteDetectorFull:  false,
-			WhiteLabelReports:  false,
-			AICircuitBreakers:  false,
+			MaxSites:             2,
+			MaxIntegrations:      1,
+			MaxTrendDays:         14,
+			MaxMonthlyVisitors:   5000,
+			MaxUptimeMonitors:    2,
+			MinUptimeIntervalMin: 15,
+			SSLExpiryAlerts:      false,
+			CustomFXEnabled:      false,
+			WasteDetectorFull:    false,
+			WhiteLabelReports:    false,
+			AICircuitBreakers:    false,
 		}
 	}
 }
@@ -155,7 +167,7 @@ func (s *Server) handleGetBillingPlan(w http.ResponseWriter, r *http.Request) {
 			"price_ngn":    "₦0/mo",
 			"description":  "Try MIC Cloud in 60 seconds with real cost tracking and live visitors.",
 			"limits":       limitsForPlan("free"),
-			"features":     []string{"Up to 2 sites", "1 cloud or cPanel connection", "14-day rising/dropping trend graphs", "Up to 5,000 monthly visitors (pulse.js)", "Multi-currency display (reference FX)", "Unneeded cost detector (headline + 1 teaser)", "Ask MIC ledger assistant"},
+			"features":     []string{"Up to 2 sites & 2 uptime monitors (15m checks)", "1 cloud or cPanel connection", "14-day rising/dropping trend graphs", "Up to 5,000 monthly visitors (pulse.js)", "Multi-currency display (reference FX)", "Unneeded cost detector (headline + 1 teaser)", "Email outage & spend-spike alerts"},
 			"paystack_url": "",
 			"global_url":   "",
 		},
@@ -166,7 +178,7 @@ func (s *Server) handleGetBillingPlan(w http.ResponseWriter, r *http.Request) {
 			"price_ngn":    "₦15,000/mo",
 			"description":  "For solo founders and developers running multiple sites & cloud providers.",
 			"limits":       limitsForPlan("pro"),
-			"features":     []string{"Unlimited sites & tag rules", "Unlimited cloud & cPanel connections", "90-day rising/dropping trend graphs", "250,000 monthly visitors (pulse.js)", "Full Unused / Unneeded Cost Detector (all leaks & teardown steps)", "Custom bank / virtual-card FX rates", "Proactive email & Slack spike alerts"},
+			"features":     []string{"Unlimited sites & cloud connections", "Unlimited 3-min Website Uptime & SSL Expiry monitors", "90-day rising/dropping trend graphs", "250,000 monthly visitors (pulse.js)", "Full Unused / Unneeded Cost Detector", "Custom bank / virtual-card FX rates", "Slack, Discord, Telegram & Email alerts"},
 			"paystack_url": strings.TrimSpace(os.Getenv("PAYSTACK_PRO_URL")),
 			"global_url":   strings.TrimSpace(os.Getenv("LEMONSQUEEZY_PRO_URL")),
 		},

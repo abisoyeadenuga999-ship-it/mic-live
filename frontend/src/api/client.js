@@ -229,9 +229,18 @@ export const api = {
   sendTestVisit: (payload) =>
     request('/api/visitors/test', { method: 'POST', body: JSON.stringify(payload) }),
 
-  // Ps6 #3, #4, #5 & #7: Auto Cost-Saving Suggestions, Unused Cost Detector & Trend Graphs
+  // Ps6 #3, #4, #5, #7 & #8: Savings, Waste Detector, Trend Graphs & Website Uptime/SSL Monitor
   getSavings: () => request('/api/savings'),
   getWaste: () => request('/api/waste'),
+  getUptime: () => request('/api/uptime'),
+  createUptimeMonitor: (payload) =>
+    request('/api/uptime', { method: 'POST', body: JSON.stringify(payload) }),
+  checkUptimeMonitorNow: (id) =>
+    request(`/api/uptime/${id}/check`, { method: 'POST' }),
+  updateUptimeMonitor: (id, payload) =>
+    request(`/api/uptime/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteUptimeMonitor: (id) =>
+    request(`/api/uptime/${id}`, { method: 'DELETE' }),
   getTrends: ({ days = 30, siteId = '' } = {}) => {
     const params = new URLSearchParams();
     if (days) params.set('days', String(days));
