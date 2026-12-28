@@ -58,16 +58,22 @@ export function checkDisposableEmail(email) {
   return domain.startsWith('10min') || domain.includes('tempmail') || domain.includes('throwaway');
 }
 
-export function getStoredToken() {
-  return localStorage.getItem(TOKEN_KEY) || '';
+// SEC-6: Session auth relies strictly on HttpOnly; Secure; SameSite=Lax cookies.
+// Purge any legacy localStorage token left from pre-Wave-2 sessions so JS never holds raw session tokens.
+export function clearLegacyStoredToken() {
+  try {
+    localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // Ignore storage access errors in private browsing modes
+  }
 }
 
-export function setStoredToken(token) {
-  if (token) {
-    localStorage.setItem(TOKEN_KEY, token);
-  } else {
-    localStorage.removeItem(TOKEN_KEY);
-  }
+export function getStoredToken() {
+  return '';
+}
+
+export function setStoredToken() {
+  clearLegacyStoredToken();
 }
 
 const TECHNICAL_PATTERN = /sql:|pgx|gorm|panic|stack|syntax error|econnrefused|failed to fetch|networkerror|load failed|statuscode:|requestid:|arn:aws|internal server/i;
@@ -84,14 +90,10 @@ function toSafeUserMessage(rawMsg, status = 0) {
 }
 
 async function request(path, options = {}) {
-  const token = getStoredToken();
   const headers = {
     'Content-Type': 'application/json',
     ...(options.headers || {})
   };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
 
   let res;
   try {
@@ -106,6 +108,17 @@ async function request(path, options = {}) {
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    // UI-5: Notify App shell when an authenticated session expires or is revoked elsewhere
+    if (
+      res.status === 401 &&
+      !path.startsWith('/api/auth/login') &&
+      !path.startsWith('/api/auth/register') &&
+      !path.startsWith('/api/auth/password') &&
+      !path.startsWith('/api/auth/me') &&
+      typeof window !== 'undefined'
+    ) {
+      window.dispatchEvent(new CustomEvent('mic:unauthorized'));
+    }
     throw new Error(toSafeUserMessage(data.error, res.status));
   }
   return data;
@@ -117,6 +130,8 @@ export const api = {
   register: (payload) => request('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
   verifySignup: (payload) => request('/api/auth/register/verify', { method: 'POST', body: JSON.stringify(payload) }),
   resendSignupCode: (payload) => request('/api/auth/register/resend', { method: 'POST', body: JSON.stringify(payload) }),
+  requestPasswordReset: (payload) => request('/api/auth/password/reset-request', { method: 'POST', body: JSON.stringify(payload) }),
+  confirmPasswordReset: (payload) => request('/api/auth/password/reset-confirm', { method: 'POST', body: JSON.stringify(payload) }),
   logout: () => request('/api/auth/logout', { method: 'POST' }),
   updateAccount: (payload) => request('/api/auth/account', { method: 'PATCH', body: JSON.stringify(payload) }),
   changePassword: (payload) => request('/api/auth/password', { method: 'POST', body: JSON.stringify(payload) }),

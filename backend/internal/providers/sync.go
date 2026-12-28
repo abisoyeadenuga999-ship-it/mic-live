@@ -1,18 +1,22 @@
 package providers
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/bisoye/mic/backend/internal/awsce"
@@ -83,8 +87,111 @@ var (
 	envNameRe   = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,63}$`)
 	fxDecimalRe = regexp.MustCompile(`^\d{1,8}(\.\d{1,8})?$`)
 	bqIdentRe   = regexp.MustCompile(`^[A-Za-z0-9_.\-:]{1,160}$`)
+	gcpTagKeyRe = regexp.MustCompile(`^[A-Za-z0-9_.\-]{1,64}$`)
 	httpClient  = &http.Client{Timeout: 30 * time.Second}
+
+	// SEC-1: Explicit allowlist of environment variables that provider integrations or webhooks may resolve.
+	// Prevents arbitrary exfiltration of DATABASE_URL, BREVO_API_KEY, AWS_SECRET_ACCESS_KEY, SMTP_PASS, etc.
+	allowedSecretEnvVars = map[string]bool{
+		"GCP_ACCESS_TOKEN":     true,
+		"AZURE_CLIENT_SECRET":  true,
+		"CLOUDFLARE_API_TOKEN": true,
+		"VERCEL_API_TOKEN":     true,
+		"CPANEL_API_TOKEN":     true,
+		"MIC_WEBHOOK_SECRET":   true,
+	}
+
+	// SEC-1: Hardened HTTP client for user-supplied cPanel hosts — blocks private/loopback/metadata IPs
+	// at socket connect time (preventing DNS-rebinding SSRF) and disables automatic HTTP redirects.
+	cpanelHTTPClient = &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: &http.Transport{
+			Proxy: nil, // Never route user-supplied host through internal proxies
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 15 * time.Second,
+				Control: func(network, address string, c syscall.RawConn) error {
+					host, _, err := net.SplitHostPort(address)
+					if err != nil {
+						return fmt.Errorf("blocked invalid target address")
+					}
+					ip := net.ParseIP(host)
+					if isBlockedSSRFIP(ip) {
+						return fmt.Errorf("blocked private or reserved destination IP")
+					}
+					return nil
+				},
+			}).DialContext,
+		},
+	}
 )
+
+func isBlockedSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+		// Block RFC 6598 CGNAT (100.64.0.0/10) and 0.0.0.0/8
+		if v4[0] == 0 || (v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) {
+			return true
+		}
+	}
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
+}
+
+// ValidateCPanelHost validates and normalizes a user-supplied cPanel host URL (SEC-1 SSRF defense).
+// Requires HTTPS, public hostname/IP, no path/query/credentials, and port 2083 or 443 only.
+func ValidateCPanelHost(raw string) (string, error) {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if s == "" {
+		return "", fmt.Errorf("cPanel host is required")
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "http://") {
+		return "", fmt.Errorf("cPanel host must use https://")
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", fmt.Errorf("invalid cPanel host URL")
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return "", fmt.Errorf("cPanel host must use https://")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", fmt.Errorf("cPanel host must be a bare https://hostname:2083 origin without path or credentials")
+	}
+
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return "", fmt.Errorf("cPanel host must be a public hostname")
+	}
+	if ip := net.ParseIP(host); ip != nil && isBlockedSSRFIP(ip) {
+		return "", fmt.Errorf("cPanel host cannot point to a private or reserved IP address")
+	}
+
+	port := u.Port()
+	if port == "" {
+		port = "2083"
+	}
+	if port != "2083" && port != "443" {
+		return "", fmt.Errorf("cPanel host port must be 2083 or 443")
+	}
+	return "https://" + net.JoinHostPort(host, port), nil
+}
 
 // DefaultSecretRef returns the Rule 7 environment reference name for each provider.
 func DefaultSecretRef(provider string) string {
@@ -106,7 +213,7 @@ func DefaultSecretRef(provider string) string {
 	}
 }
 
-// ResolveEnvSecret reads a credential from process environment via a validated "env:VAR_NAME" reference.
+// ResolveEnvSecret reads an allowlisted credential from process environment via "env:VAR_NAME".
 func ResolveEnvSecret(secretRef, fallbackRef string) (string, string, error) {
 	ref := strings.TrimSpace(secretRef)
 	if ref == "" {
@@ -116,8 +223,8 @@ func ResolveEnvSecret(secretRef, fallbackRef string) (string, string, error) {
 		return "", ref, fmt.Errorf("secret_ref must use env:<VAR_NAME> format")
 	}
 	varName := strings.TrimPrefix(ref, "env:")
-	if !envNameRe.MatchString(varName) {
-		return "", ref, fmt.Errorf("invalid secret_ref environment variable name")
+	if !envNameRe.MatchString(varName) || !allowedSecretEnvVars[varName] {
+		return "", ref, fmt.Errorf("secret_ref %s is not an allowed provider secret variable", ref)
 	}
 	val := strings.TrimSpace(os.Getenv(varName))
 	if val == "" {
@@ -180,6 +287,12 @@ func SyncIntegration(ctx context.Context, db *sql.DB, integrationID, userID stri
 
 	nowUTC := time.Now().UTC()
 	monthStart := time.Date(nowUTC.Year(), nowUTC.Month(), 1, 0, 0, 0, 0, time.UTC)
+	// TB-3: During the first 4 days of a new UTC month, also re-sync the previous UTC month
+	// so lagging 12-48h provider charges (e.g. Vercel 26h lag, GCP/Azure exports) are never dropped.
+	syncStart := monthStart
+	if nowUTC.Day() <= 4 && provider != "cpanel" {
+		syncStart = monthStart.AddDate(0, -1, 0)
+	}
 	endExclusive := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
 
 	demoMode := isProviderDemo(provider, cfg)
@@ -197,13 +310,13 @@ func SyncIntegration(ctx context.Context, db *sql.DB, integrationID, userID stri
 		case "cpanel":
 			lines, latestEnd, err = fetchCPanelCostsAndSpace(ctx, db, userID, cfg, secretRef, tagKey, sites, monthStart, endExclusive, nowUTC)
 		case "gcp":
-			lines, latestEnd, err = fetchGCPBigQueryCosts(ctx, cfg, secretRef, tagKey, monthStart, endExclusive)
+			lines, latestEnd, err = fetchGCPBigQueryCosts(ctx, cfg, secretRef, tagKey, syncStart, endExclusive)
 		case "azure":
-			lines, latestEnd, err = fetchAzureCosts(ctx, cfg, secretRef, tagKey, monthStart, endExclusive)
+			lines, latestEnd, err = fetchAzureCosts(ctx, cfg, secretRef, tagKey, syncStart, endExclusive)
 		case "cloudflare":
-			lines, latestEnd, err = fetchCloudflareCosts(ctx, cfg, secretRef, tagKey, monthStart, endExclusive)
+			lines, latestEnd, err = fetchCloudflareCosts(ctx, cfg, secretRef, tagKey, syncStart, endExclusive)
 		case "vercel":
-			lines, latestEnd, err = fetchVercelCosts(ctx, cfg, secretRef, tagKey, monthStart, endExclusive)
+			lines, latestEnd, err = fetchVercelCosts(ctx, cfg, secretRef, tagKey, syncStart, endExclusive)
 		default:
 			err = fmt.Errorf("unsupported provider: %s", provider)
 		}
@@ -238,10 +351,36 @@ func SyncIntegration(ctx context.Context, db *sql.DB, integrationID, userID stri
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM cloud_costs
-		WHERE integration_id = $1 AND usage_start >= $2 AND usage_start < $3
-	`, integrationID, monthStart, endExclusive); err != nil {
+		DELETE FROM cloud_costs c
+		WHERE c.integration_id = $1
+		  AND c.usage_start >= $2
+		  AND c.usage_start < $3
+		  AND NOT EXISTS (
+		      SELECT 1 FROM billing_totals f
+		      WHERE f.site_id = c.site_id
+		        AND f.status = 'final'
+		        AND f.period_start <= c.usage_start
+		        AND f.period_end > c.usage_start
+		  )
+	`, integrationID, syncStart, endExclusive); err != nil {
 		return nil, fmt.Errorf("refresh period slice: %w", err)
+	}
+
+	finalized := map[string]bool{}
+	fRows, fErr := tx.QueryContext(ctx, `
+		SELECT bt.site_id, to_char(bt.period_start AT TIME ZONE 'UTC', 'YYYY-MM')
+		FROM billing_totals bt
+		JOIN sites s ON s.id = bt.site_id
+		WHERE s.user_id = $1 AND bt.status = 'final' AND bt.period_start >= $2 AND bt.period_start < $3
+	`, userID, syncStart, endExclusive)
+	if fErr == nil {
+		for fRows.Next() {
+			var sid, ym string
+			if fRows.Scan(&sid, &ym) == nil {
+				finalized[sid+"|"+ym] = true
+			}
+		}
+		fRows.Close()
 	}
 
 	upserted := 0
@@ -251,6 +390,9 @@ func SyncIntegration(ctx context.Context, db *sql.DB, integrationID, userID stri
 			if matched, ok := siteByTag[strings.ToLower(ln.TagKey)+"="+strings.ToLower(ln.TagValue)]; ok {
 				siteID = sql.NullString{String: matched, Valid: true}
 			}
+		}
+		if siteID.Valid && finalized[siteID.String+"|"+ln.UsageStart.UTC().Format("2006-01")] {
+			continue
 		}
 
 		tagsMap := map[string]string{}
@@ -325,7 +467,7 @@ func SyncIntegration(ctx context.Context, db *sql.DB, integrationID, userID stri
 		Provider:      provider,
 		LinesUpserted: upserted,
 		Snapshots:     snapRows,
-		PeriodStart:   monthStart.Format("2006-01-02"),
+		PeriodStart:   syncStart.Format("2006-01-02"),
 		PeriodEnd:     endExclusive.Format("2006-01-02"),
 		CostAsOf:      latestEnd,
 		SyncedAt:      syncedAt,
@@ -373,10 +515,19 @@ func fetchGCPBigQueryCosts(
 		return nil, time.Time{}, fmt.Errorf("invalid GCP project_id, bigquery_dataset, or billing_table identifier")
 	}
 
+	// SEC-5: Strict tagKey validation + parameterized BigQuery @tag_key (zero SQL interpolation).
 	labelExpr := "''"
+	queryParams := []map[string]any{}
 	if tagKey != "" {
-		safeTag := strings.ReplaceAll(tagKey, "'", "")
-		labelExpr = fmt.Sprintf("COALESCE((SELECT l.value FROM UNNEST(labels) l WHERE LOWER(l.key) = LOWER('%s') LIMIT 1), '')", safeTag)
+		if !gcpTagKeyRe.MatchString(tagKey) {
+			return nil, time.Time{}, fmt.Errorf("invalid GCP label tag_key (only letters, digits, _, -, . allowed)")
+		}
+		labelExpr = "COALESCE((SELECT l.value FROM UNNEST(labels) l WHERE LOWER(l.key) = LOWER(@tag_key) LIMIT 1), '')"
+		queryParams = append(queryParams, map[string]any{
+			"name":           "tag_key",
+			"parameterType":  map[string]string{"type": "STRING"},
+			"parameterValue": map[string]string{"value": tagKey},
+		})
 	}
 	query := fmt.Sprintf(`
 		SELECT FORMAT_TIMESTAMP('%%Y-%%m-%%d', TIMESTAMP_TRUNC(usage_start_time, DAY, 'UTC')) AS day_utc,
@@ -390,10 +541,15 @@ func fetchGCPBigQueryCosts(
 		HAVING SUM(cost) != 0
 	`, labelExpr, proj, dataset, table, startUTC.Format(time.RFC3339), endExclusiveUTC.Format(time.RFC3339))
 
-	body, _ := json.Marshal(map[string]any{
+	reqPayload := map[string]any{
 		"query":        query,
 		"useLegacySql": false,
-	})
+	}
+	if len(queryParams) > 0 {
+		reqPayload["parameterMode"] = "NAMED"
+		reqPayload["queryParameters"] = queryParams
+	}
+	body, _ := json.Marshal(reqPayload)
 	endpoint := fmt.Sprintf("https://bigquery.googleapis.com/bigquery/v2/projects/%s/queries", url.PathEscape(proj))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -534,94 +690,118 @@ func fetchAzureCosts(
 		},
 	})
 	qURL := fmt.Sprintf("https://management.azure.com/subscriptions/%s/providers/Microsoft.CostManagement/query?api-version=2023-11-01", url.PathEscape(subID))
-	qReq, err := http.NewRequestWithContext(ctx, http.MethodPost, qURL, bytes.NewReader(qPayload))
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	qReq.Header.Set("Authorization", "Bearer "+tokData.AccessToken)
-	qReq.Header.Set("Content-Type", "application/json")
-
-	qResp, err := httpClient.Do(qReq)
-	if err != nil {
-		return nil, time.Time{}, fmt.Errorf("azure cost query: %w", err)
-	}
-	defer qResp.Body.Close()
-	if qResp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(qResp.Body, 512))
-		return nil, time.Time{}, fmt.Errorf("azure cost query HTTP %d: %s", qResp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-
-	var out struct {
-		Properties struct {
-			Columns []struct {
-				Name string `json:"name"`
-			} `json:"columns"`
-			Rows [][]any `json:"rows"`
-		} `json:"properties"`
-	}
-	if err := json.NewDecoder(qResp.Body).Decode(&out); err != nil {
-		return nil, time.Time{}, fmt.Errorf("decode azure cost query: %w", err)
-	}
-
-	colIdx := map[string]int{}
-	for i, c := range out.Properties.Columns {
-		colIdx[strings.ToLower(c.Name)] = i
-	}
 
 	var lines []rawCostLine
 	var latest time.Time
-	for _, row := range out.Properties.Rows {
-		costIdx, okCost := colIdx["cost"]
-		if !okCost {
-			costIdx = 0
+	nextURL := qURL
+
+	// BUG-6: Follow Azure nextLink pagination up to 25 pages so large subscriptions never drop rows.
+	for page := 0; page < 25 && nextURL != ""; page++ {
+		var qReq *http.Request
+		var err error
+		if page == 0 {
+			qReq, err = http.NewRequestWithContext(ctx, http.MethodPost, nextURL, bytes.NewReader(qPayload))
+		} else {
+			qReq, err = http.NewRequestWithContext(ctx, http.MethodPost, nextURL, bytes.NewReader(qPayload))
 		}
-		dateIdx, okDate := colIdx["usagedate"]
-		if !okDate {
-			dateIdx = 1
-		}
-		svcIdx, okSvc := colIdx["servicename"]
-		if !okSvc {
-			svcIdx = 2
-		}
-		if costIdx >= len(row) || dateIdx >= len(row) || svcIdx >= len(row) {
-			continue
-		}
-		amt := normalizeDecimal(fmt.Sprint(row[costIdx]))
-		if amt == "" {
-			continue
-		}
-		rawDate := strings.TrimSuffix(fmt.Sprint(row[dateIdx]), ".0")
-		bStart, err := time.Parse("20060102", rawDate)
 		if err != nil {
-			bStart, err = time.Parse("2006-01-02", rawDate)
-			if err != nil {
+			return nil, time.Time{}, err
+		}
+		qReq.Header.Set("Authorization", "Bearer "+tokData.AccessToken)
+		qReq.Header.Set("Content-Type", "application/json")
+
+		qResp, err := httpClient.Do(qReq)
+		if err != nil {
+			return nil, time.Time{}, fmt.Errorf("azure cost query: %w", err)
+		}
+		if qResp.StatusCode >= 300 {
+			msg, _ := io.ReadAll(io.LimitReader(qResp.Body, 512))
+			qResp.Body.Close()
+			return nil, time.Time{}, fmt.Errorf("azure cost query HTTP %d: %s", qResp.StatusCode, strings.TrimSpace(string(msg)))
+		}
+
+		var out struct {
+			Properties struct {
+				NextLink string `json:"nextLink"`
+				Columns  []struct {
+					Name string `json:"name"`
+				} `json:"columns"`
+				Rows [][]any `json:"rows"`
+			} `json:"properties"`
+		}
+		dec := json.NewDecoder(qResp.Body)
+		dec.UseNumber()
+		decodeErr := dec.Decode(&out)
+		qResp.Body.Close()
+		if decodeErr != nil {
+			return nil, time.Time{}, fmt.Errorf("decode azure cost query: %w", decodeErr)
+		}
+
+		colIdx := map[string]int{}
+		for i, c := range out.Properties.Columns {
+			colIdx[strings.ToLower(c.Name)] = i
+		}
+
+		for _, row := range out.Properties.Rows {
+			costIdx, okCost := colIdx["cost"]
+			if !okCost {
+				costIdx = 0
+			}
+			dateIdx, okDate := colIdx["usagedate"]
+			if !okDate {
+				dateIdx = 1
+			}
+			svcIdx, okSvc := colIdx["servicename"]
+			if !okSvc {
+				svcIdx = 2
+			}
+			if costIdx >= len(row) || dateIdx >= len(row) || svcIdx >= len(row) {
 				continue
 			}
+			amt := normalizeDecimal(fmt.Sprint(row[costIdx]))
+			if amt == "" {
+				continue
+			}
+			rawDate := strings.TrimSuffix(fmt.Sprint(row[dateIdx]), ".0")
+			bStart, err := time.Parse("20060102", rawDate)
+			if err != nil {
+				bStart, err = time.Parse("2006-01-02", rawDate)
+				if err != nil {
+					continue
+				}
+			}
+			bStart = bStart.UTC()
+			bEnd := bStart.AddDate(0, 0, 1)
+			if bEnd.After(latest) {
+				latest = bEnd
+			}
+			svc := fmt.Sprint(row[svcIdx])
+			curr := "USD"
+			if ci, ok := colIdx["currency"]; ok && ci < len(row) && row[ci] != nil {
+				curr = fmt.Sprint(row[ci])
+			}
+			tagVal := ""
+			if ti, ok := colIdx["tagvalue"]; ok && ti < len(row) && row[ti] != nil {
+				tagVal = strings.TrimSpace(fmt.Sprint(row[ti]))
+			}
+			lines = append(lines, rawCostLine{
+				Service:    svc,
+				TagKey:     tagKey,
+				TagValue:   tagVal,
+				Amount:     amt,
+				Currency:   curr,
+				UsageStart: bStart,
+				UsageEnd:   bEnd,
+				LineKey:    fmt.Sprintf("azure:%s:%s:%s:%s=%s", bStart.Format("2006-01-02"), bEnd.Format("2006-01-02"), svc, tagKey, tagVal),
+			})
 		}
-		bStart = bStart.UTC()
-		bEnd := bStart.AddDate(0, 0, 1)
-		if bEnd.After(latest) {
-			latest = bEnd
+
+		next := strings.TrimSpace(out.Properties.NextLink)
+		if next != "" && strings.HasPrefix(next, "https://management.azure.com/") {
+			nextURL = next
+		} else {
+			nextURL = ""
 		}
-		svc := fmt.Sprint(row[svcIdx])
-		curr := "USD"
-		if ci, ok := colIdx["currency"]; ok && ci < len(row) && row[ci] != nil {
-			curr = fmt.Sprint(row[ci])
-		}
-		tagVal := ""
-		if ti, ok := colIdx["tagvalue"]; ok && ti < len(row) && row[ti] != nil {
-			tagVal = strings.TrimSpace(fmt.Sprint(row[ti]))
-		}
-		lines = append(lines, rawCostLine{
-			Service:    svc,
-			TagKey:     tagKey,
-			TagValue:   tagVal,
-			Amount:     amt,
-			Currency:   curr,
-			UsageStart: bStart,
-			UsageEnd:   bEnd,
-			LineKey:    fmt.Sprintf("azure:%s:%s:%s:%s=%s", bStart.Format("2006-01-02"), bEnd.Format("2006-01-02"), svc, tagKey, tagVal),
-		})
 	}
 	return lines, latest, nil
 }
@@ -643,75 +823,93 @@ func fetchCloudflareCosts(
 		return nil, time.Time{}, fmt.Errorf("cloudflare integration requires account_id")
 	}
 
-	endpoint := fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/billing/history?per_page=50", url.PathEscape(acctID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, time.Time{}, fmt.Errorf("cloudflare billing request: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, time.Time{}, fmt.Errorf("cloudflare billing HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-
-	var out struct {
-		Success bool `json:"success"`
-		Result  []struct {
-			ID          string      `json:"id"`
-			Description string      `json:"description"`
-			Type        string      `json:"type"`
-			Amount      json.Number `json:"amount"`
-			Currency    string      `json:"currency"`
-			OccurredAt  string      `json:"occurred_at"`
-		} `json:"result"`
-	}
-	dec := json.NewDecoder(resp.Body)
-	dec.UseNumber()
-	if err := dec.Decode(&out); err != nil {
-		return nil, time.Time{}, fmt.Errorf("decode cloudflare billing history: %w", err)
-	}
-
 	var lines []rawCostLine
 	var latest time.Time
-	for _, item := range out.Result {
-		t, err := time.Parse(time.RFC3339, item.OccurredAt)
+	mappedTagVal := strings.TrimSpace(cfg.SiteTagValue)
+
+	// BUG-6: Paginate Cloudflare billing/history across all pages (up to 20 pages) and honor optional site_tag_value.
+	for page := 1; page <= 20; page++ {
+		endpoint := fmt.Sprintf(
+			"https://api.cloudflare.com/client/v4/accounts/%s/billing/history?per_page=50&page=%d",
+			url.PathEscape(acctID), page,
+		)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
-			continue
+			return nil, time.Time{}, err
 		}
-		t = t.UTC()
-		if t.Before(startUTC) || !t.Before(endExclusiveUTC) {
-			continue
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return nil, time.Time{}, fmt.Errorf("cloudflare billing request: %w", err)
 		}
-		amt := normalizeDecimal(item.Amount.String())
-		if amt == "" {
-			continue
+		if resp.StatusCode >= 300 {
+			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			return nil, time.Time{}, fmt.Errorf("cloudflare billing HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 		}
-		bStart := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
-		bEnd := bStart.AddDate(0, 0, 1)
-		if t.After(latest) {
-			latest = t
+
+		var out struct {
+			Success    bool `json:"success"`
+			ResultInfo struct {
+				Page       int `json:"page"`
+				TotalPages int `json:"total_pages"`
+			} `json:"result_info"`
+			Result []struct {
+				ID          string      `json:"id"`
+				Description string      `json:"description"`
+				Type        string      `json:"type"`
+				Amount      json.Number `json:"amount"`
+				Currency    string      `json:"currency"`
+				OccurredAt  string      `json:"occurred_at"`
+			} `json:"result"`
 		}
-		svc := strings.TrimSpace(item.Description)
-		if svc == "" {
-			svc = "Cloudflare " + item.Type
+		dec := json.NewDecoder(resp.Body)
+		dec.UseNumber()
+		decodeErr := dec.Decode(&out)
+		resp.Body.Close()
+		if decodeErr != nil {
+			return nil, time.Time{}, fmt.Errorf("decode cloudflare billing history: %w", decodeErr)
 		}
-		lines = append(lines, rawCostLine{
-			Service:    svc,
-			TagKey:     tagKey,
-			TagValue:   "",
-			Amount:     amt,
-			Currency:   item.Currency,
-			UsageStart: bStart,
-			UsageEnd:   bEnd,
-			LineKey:    fmt.Sprintf("cloudflare:%s:%s", item.ID, bStart.Format("2006-01-02")),
-		})
+
+		for _, item := range out.Result {
+			t, err := time.Parse(time.RFC3339, item.OccurredAt)
+			if err != nil {
+				continue
+			}
+			t = t.UTC()
+			if t.Before(startUTC) || !t.Before(endExclusiveUTC) {
+				continue
+			}
+			amt := normalizeDecimal(item.Amount.String())
+			if amt == "" {
+				continue
+			}
+			bStart := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+			bEnd := bStart.AddDate(0, 0, 1)
+			if t.After(latest) {
+				latest = t
+			}
+			svc := strings.TrimSpace(item.Description)
+			if svc == "" {
+				svc = "Cloudflare " + item.Type
+			}
+			lines = append(lines, rawCostLine{
+				Service:    svc,
+				TagKey:     tagKey,
+				TagValue:   mappedTagVal,
+				Amount:     amt,
+				Currency:   item.Currency,
+				UsageStart: bStart,
+				UsageEnd:   bEnd,
+				LineKey:    fmt.Sprintf("cloudflare:%s:%s", item.ID, bStart.Format("2006-01-02")),
+			})
+		}
+
+		if len(out.Result) == 0 || (out.ResultInfo.TotalPages > 0 && page >= out.ResultInfo.TotalPages) || len(out.Result) < 50 {
+			break
+		}
 	}
 	return lines, latest, nil
 }
@@ -752,15 +950,20 @@ func fetchVercelCosts(
 		return nil, time.Time{}, fmt.Errorf("vercel billing HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, time.Time{}, err
-	}
+	// BUG-6: Stream Vercel NDJSON line-by-line instead of silently truncating at 8 MB.
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
 
 	var lines []rawCostLine
 	var latest time.Time
-	for idx, rawLine := range strings.Split(strings.TrimSpace(string(rawBody)), "\n") {
-		rawLine = strings.TrimSpace(rawLine)
+	keyCounts := map[string]int{}
+	lineCount := 0
+	for scanner.Scan() {
+		lineCount++
+		if lineCount > 100000 {
+			return nil, time.Time{}, fmt.Errorf("vercel billing response exceeded 100000 lines")
+		}
+		rawLine := strings.TrimSpace(scanner.Text())
 		if rawLine == "" || rawLine == "[" || rawLine == "]" {
 			continue
 		}
@@ -807,6 +1010,9 @@ func fetchVercelCosts(
 		if tagVal == "" && rec.ResourceName != "" {
 			tagVal = strings.TrimSpace(rec.ResourceName)
 		}
+		baseKey := fmt.Sprintf("vercel:%s:%s:%s:%s:%s", bStart.Format(time.RFC3339), bEnd.Format(time.RFC3339), svc, rec.ResourceName, tagVal)
+		occ := keyCounts[baseKey]
+		keyCounts[baseKey] = occ + 1
 		lines = append(lines, rawCostLine{
 			Service:    svc,
 			TagKey:     tagKey,
@@ -815,8 +1021,11 @@ func fetchVercelCosts(
 			Currency:   rec.BillingCurrency,
 			UsageStart: bStart,
 			UsageEnd:   bEnd,
-			LineKey:    fmt.Sprintf("vercel:%s:%s:%s:%s:%d", bStart.Format("2006-01-02"), bEnd.Format("2006-01-02"), svc, tagVal, idx),
+			LineKey:    fmt.Sprintf("%s#%d", baseKey, occ),
 		})
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, time.Time{}, fmt.Errorf("read vercel billing stream: %w", err)
 	}
 	return lines, latest, nil
 }
@@ -832,20 +1041,17 @@ func fetchCPanelCostsAndSpace(
 	sites []siteTag,
 	startUTC, endExclusiveUTC, nowUTC time.Time,
 ) ([]rawCostLine, time.Time, error) {
-	token, _, err := ResolveEnvSecret(secretRef, DefaultSecretRef("cpanel"))
+	token, _, err := ResolveEnvSecret(DefaultSecretRef("cpanel"), DefaultSecretRef("cpanel"))
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	host := strings.TrimRight(strings.TrimSpace(cfg.CPanelHost), "/")
 	user := strings.TrimSpace(cfg.CPanelUsername)
-	if host == "" || user == "" {
+	if strings.TrimSpace(cfg.CPanelHost) == "" || user == "" {
 		return nil, time.Time{}, fmt.Errorf("cPanel integration requires cpanel_host and cpanel_username")
 	}
-	if !strings.HasPrefix(host, "https://") && !strings.HasPrefix(host, "http://") {
-		host = "https://" + host
-	}
-	if !strings.Contains(host[8:], ":") {
-		host += ":2083"
+	host, err := ValidateCPanelHost(cfg.CPanelHost)
+	if err != nil {
+		return nil, time.Time{}, err
 	}
 
 	endpoint := host + "/execute/StatsBar/get_stats?display=diskusage%7Cbandwidthusage"
@@ -855,7 +1061,7 @@ func fetchCPanelCostsAndSpace(
 	}
 	req.Header.Set("Authorization", fmt.Sprintf("cpanel %s:%s", user, token))
 
-	resp, err := httpClient.Do(req)
+	resp, err := cpanelHTTPClient.Do(req)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("cpanel uapi request: %w", err)
 	}
@@ -911,19 +1117,32 @@ func buildCPanelPlanCostLines(cfg ProviderConfig, tagKey string, sites []siteTag
 	if tagKey == "" {
 		tagKey = "Site"
 	}
-	monthly, _ := strconv.ParseFloat(strings.TrimSpace(cfg.MonthlyPlanUSD), 64)
-	if monthly <= 0 {
+	// BUG-5: Exact big.Rat pro-ration with zero float64 drift; final day absorbs rounding remainder.
+	monthlyRat, ok := new(big.Rat).SetString(strings.TrimSpace(cfg.MonthlyPlanUSD))
+	if !ok || monthlyRat.Sign() <= 0 {
 		return nil, nowUTC
 	}
 	nextMonth := monthStart.AddDate(0, 1, 0)
-	daysInMonth := nextMonth.Sub(monthStart).Hours() / 24.0
+	daysInMonth := int(nextMonth.Sub(monthStart).Hours() / 24)
 	if daysInMonth < 28 {
 		daysInMonth = 30
 	}
-	dailyUSD := monthly / daysInMonth
 	daysElapsed := nowUTC.Day()
 	if daysElapsed < 1 {
 		daysElapsed = 1
+	}
+	if daysElapsed > daysInMonth {
+		daysElapsed = daysInMonth
+	}
+
+	scale := new(big.Int).Exp(big.NewInt(10), big.NewInt(8), nil)
+	monthlyScaled := new(big.Rat).Mul(monthlyRat, new(big.Rat).SetInt(scale))
+	monthlyUnits := new(big.Int).Quo(monthlyScaled.Num(), monthlyScaled.Denom())
+	dailyBase := new(big.Int).Quo(monthlyUnits, big.NewInt(int64(daysInMonth)))
+	dailyRem := new(big.Int).Rem(monthlyUnits, big.NewInt(int64(daysInMonth)))
+
+	formatScaled := func(units *big.Int) string {
+		return new(big.Rat).SetFrac(units, scale).FloatString(8)
 	}
 
 	targetTagVal := strings.TrimSpace(cfg.SiteTagValue)
@@ -935,26 +1154,36 @@ func buildCPanelPlanCostLines(cfg ProviderConfig, tagKey string, sites []siteTag
 		dayEnd := dayStart.AddDate(0, 0, 1)
 		latest = dayEnd
 
+		dayUnits := new(big.Int).Set(dailyBase)
+		if d == daysInMonth-1 {
+			dayUnits.Add(dayUnits, dailyRem)
+		}
+
 		if targetTagVal != "" || len(sites) == 0 {
-			amt := strconv.FormatFloat(dailyUSD, 'f', 8, 64)
 			lines = append(lines, rawCostLine{
 				Service:    "cPanel Shared Hosting Plan",
 				TagKey:     tagKey,
 				TagValue:   targetTagVal,
-				Amount:     amt,
+				Amount:     formatScaled(dayUnits),
 				Currency:   "USD",
 				UsageStart: dayStart,
 				UsageEnd:   dayEnd,
 				LineKey:    fmt.Sprintf("cpanel:%s:%s:plan:%s=%s", dayStart.Format("2006-01-02"), dayEnd.Format("2006-01-02"), tagKey, targetTagVal),
 			})
 		} else {
-			share := strconv.FormatFloat(dailyUSD/float64(len(sites)), 'f', 8, 64)
-			for _, s := range sites {
+			nSites := big.NewInt(int64(len(sites)))
+			perSite := new(big.Int).Quo(dayUnits, nSites)
+			siteRem := new(big.Int).Rem(dayUnits, nSites)
+			for idx, s := range sites {
+				shareUnits := new(big.Int).Set(perSite)
+				if idx == len(sites)-1 {
+					shareUnits.Add(shareUnits, siteRem)
+				}
 				lines = append(lines, rawCostLine{
 					Service:    "cPanel Shared Hosting Plan",
 					TagKey:     s.TagKey,
 					TagValue:   s.TagValue,
-					Amount:     share,
+					Amount:     formatScaled(shareUnits),
 					Currency:   "USD",
 					UsageStart: dayStart,
 					UsageEnd:   dayEnd,
@@ -970,7 +1199,7 @@ func recordCPanelSpaceEvents(ctx context.Context, db *sql.DB, userID string, cfg
 	if len(sites) == 0 {
 		return
 	}
-	targetSiteID := sites[0].ID
+	targetSiteID := ""
 	wantVal := strings.ToLower(strings.TrimSpace(cfg.SiteTagValue))
 	if wantVal != "" {
 		for _, s := range sites {
@@ -979,6 +1208,12 @@ func recordCPanelSpaceEvents(ctx context.Context, db *sql.DB, userID string, cfg
 				break
 			}
 		}
+		// BUG-1: Never silently misattribute to sites[0] if an explicit site_tag_value does not match.
+		if targetSiteID == "" {
+			return
+		}
+	} else {
+		targetSiteID = sites[0].ID
 	}
 
 	if diskGB > 0 {
@@ -991,17 +1226,35 @@ func recordCPanelSpaceEvents(ctx context.Context, db *sql.DB, userID string, cfg
 		}
 		_, _ = metering.Insert(ctx, db, targetSiteID, userID, ev, nowUTC)
 	}
+	// BUG-1: cPanel StatsBar bandwidthusage is cumulative MTD; emit ONLY the incremental delta
+	// above already-recorded cPanel bandwidth in this UTC month so rollups never over-count ~15x.
 	if bwGB > 0 {
-		ev := metering.Event{
-			EventID:   fmt.Sprintf("cpanel-bw-%s", nowUTC.Format("2006-01-02")),
-			EventType: "bandwidth",
-			Amount:    strconv.FormatFloat(bwGB, 'f', 8, 64),
-			Unit:      "GB",
-			Timestamp: nowUTC,
+		monthStart := time.Date(nowUTC.Year(), nowUTC.Month(), 1, 0, 0, 0, 0, time.UTC)
+		nextMonth := monthStart.AddDate(0, 1, 0)
+		var prevRecordedStr string
+		_ = db.QueryRowContext(ctx, `
+			SELECT COALESCE(SUM(amount), 0)::numeric(20,8)::text
+			FROM usage_events
+			WHERE site_id = $1
+			  AND event_type = 'bandwidth'
+			  AND event_id LIKE 'cpanel-bw-%'
+			  AND billing_timestamp >= $2
+			  AND billing_timestamp < $3
+		`, targetSiteID, monthStart, nextMonth).Scan(&prevRecordedStr)
+		prevRecorded, _ := strconv.ParseFloat(strings.TrimSpace(prevRecordedStr), 64)
+		deltaGB := bwGB - prevRecorded
+		if deltaGB > 0.00000001 {
+			ev := metering.Event{
+				EventID:   fmt.Sprintf("cpanel-bw-%s", nowUTC.Format("2006-01-02-150405")),
+				EventType: "bandwidth",
+				Amount:    strconv.FormatFloat(deltaGB, 'f', 8, 64),
+				Unit:      "GB",
+				Timestamp: nowUTC,
+			}
+			_, _ = metering.Insert(ctx, db, targetSiteID, userID, ev, nowUTC)
 		}
-		_, _ = metering.Insert(ctx, db, targetSiteID, userID, ev, nowUTC)
 	}
-	_, _ = metering.RunRollup(ctx, db)
+	_, _ = metering.RunRollupForUser(ctx, db, userID)
 }
 
 // --- Deterministic Sandbox Demo Data per Provider ---
@@ -1087,16 +1340,17 @@ func generateProviderDemoLines(provider string, cfg ProviderConfig, monthStart, 
 	return lines, latestEnd
 }
 
+// normalizeDecimal parses exact decimal/scientific strings with big.Rat (BUG-5: zero float64 drift, rejects NaN/Inf).
 func normalizeDecimal(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "<nil>" {
 		return ""
 	}
-	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || f == 0 {
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || r.Sign() == 0 {
 		return ""
 	}
-	return strconv.FormatFloat(f, 'f', 8, 64)
+	return r.FloatString(8)
 }
 
 func loadUserSites(ctx context.Context, db *sql.DB, userID string) ([]siteTag, string, error) {

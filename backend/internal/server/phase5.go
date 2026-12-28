@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -149,9 +150,9 @@ func (s *Server) handleCostRanking(w http.ResponseWriter, r *http.Request) {
 			       sr.cloud_tag_value,
 			       sr.is_unallocated,
 			       COALESCE(lc.providers, ARRAY[]::text[]) AS providers,
-			       COALESCE(s1.running_cost, lc.running_cost, 0)::numeric(20,8) AS cur_cost,
-			       COALESCE(s1.usage_charges, lu.usage_charges, 0)::numeric(20,8) AS cur_usage,
-			       COALESCE(s1.margin, COALESCE(lu.usage_charges, 0) - COALESCE(lc.running_cost, 0), 0)::numeric(20,8) AS cur_margin,
+			       COALESCE(lc.running_cost, s1.running_cost, 0)::numeric(20,8) AS cur_cost,
+			       COALESCE(lu.usage_charges, s1.usage_charges, 0)::numeric(20,8) AS cur_usage,
+			       (COALESCE(lu.usage_charges, s1.usage_charges, 0) - COALESCE(lc.running_cost, s1.running_cost, 0))::numeric(20,8) AS cur_margin,
 			       (s1.taken_at IS NOT NULL AND s2.taken_at IS NOT NULL) AS has_refresh_delta,
 			       COALESCE(s1.running_cost - s2.running_cost, 0)::numeric(20,8) AS delta_refresh_cost,
 			       COALESCE(s1.usage_charges - s2.usage_charges, 0)::numeric(20,8) AS delta_refresh_usage,
@@ -359,13 +360,11 @@ func (s *Server) handleCreateWebhookEndpoint(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	secretRef := strings.TrimSpace(req.SecretRef)
-	if secretRef == "" {
-		secretRef = "env:MIC_WEBHOOK_SECRET"
-	}
-	if !strings.HasPrefix(secretRef, "env:") {
-		writeError(w, http.StatusBadRequest, "secret_ref must reference an environment variable (env:VAR_NAME)")
+	if secretRef != "" && secretRef != "env:MIC_WEBHOOK_SECRET" {
+		writeError(w, http.StatusBadRequest, "secret_ref must be env:MIC_WEBHOOK_SECRET (Rule 7)")
 		return
 	}
+	secretRef = "env:MIC_WEBHOOK_SECRET"
 
 	rawToken, prefix, tokenHash, err := auth.NewWebhookToken()
 	if err != nil {
@@ -424,12 +423,22 @@ func (s *Server) handleRevokeWebhookEndpoint(w http.ResponseWriter, r *http.Requ
 // --- Inbound Provider-Signed Budget Alert Webhook (POST /api/webhooks/budget-alerts) ---
 
 func (s *Server) handleInboundBudgetAlertWebhook(w http.ResponseWriter, r *http.Request) {
+	// SEC-4: Rate-limit inbound webhook traffic per IP and cap payload size to 64 KB.
+	if !s.checkRateLimit("whip:"+s.clientIP(r), 120, 1*time.Minute) {
+		writeError(w, http.StatusTooManyRequests, "Webhook rate limit exceeded")
+		return
+	}
+
 	rawToken := extractWebhookToken(r)
 	if rawToken == "" {
 		writeError(w, http.StatusUnauthorized, "Missing webhook token (X-MIC-Webhook-Token or Authorization: Bearer mic_whk_...)")
 		return
 	}
 	tokenHash := auth.HashToken(rawToken)
+	if !s.checkRateLimit("wh:"+tokenHash[:16], 60, 1*time.Minute) {
+		writeError(w, http.StatusTooManyRequests, "Rate limit exceeded for this webhook endpoint")
+		return
+	}
 
 	var endpointID, userID, epProvider, secretRef string
 	err := s.db.QueryRowContext(r.Context(), `
@@ -442,30 +451,30 @@ func (s *Server) handleInboundBudgetAlertWebhook(w http.ResponseWriter, r *http.
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10) // 64 KB max webhook payload
 	rawBody, err := io.ReadAll(r.Body)
-	if err != nil || len(rawBody) == 0 {
+	if err != nil {
+		writeError(w, http.StatusRequestEntityTooLarge, "Webhook payload exceeds 64 KB limit or could not be read")
+		return
+	}
+	if len(rawBody) == 0 {
 		writeError(w, http.StatusBadRequest, "Empty webhook body")
 		return
 	}
 
-	// Verify provider HMAC-SHA256 signature.
-	// If secret_ref resolves to a configured env secret, enforce valid HMAC-SHA256 strictly.
-	// Otherwise allow HMAC signed with the endpoint rawToken itself when signature header is provided.
+	// SEC-4: Unconditional HMAC-SHA256 verification.
+	// Uses configured env:MIC_WEBHOOK_SECRET when set, otherwise verifies against rawToken.
+	// Unsigned requests are never accepted.
 	sigHeader := extractWebhookSignature(r)
-	sigValid := false
+	signingKey := rawToken
 	if envSecret, _, envErr := providers.ResolveEnvSecret(secretRef, "env:MIC_WEBHOOK_SECRET"); envErr == nil && envSecret != "" {
-		if !verifyHMACSHA256(rawBody, envSecret, sigHeader) {
-			writeError(w, http.StatusUnauthorized, "Invalid webhook HMAC-SHA256 signature")
-			return
-		}
-		sigValid = true
-	} else if sigHeader != "" {
-		if !verifyHMACSHA256(rawBody, rawToken, sigHeader) {
-			writeError(w, http.StatusUnauthorized, "Invalid webhook HMAC-SHA256 signature")
-			return
-		}
-		sigValid = true
+		signingKey = envSecret
 	}
+	if !verifyHMACSHA256(rawBody, signingKey, sigHeader) {
+		writeError(w, http.StatusUnauthorized, "Valid webhook HMAC-SHA256 signature is required (X-MIC-Signature)")
+		return
+	}
+	sigValid := true
 
 	alert, err := normalizeProviderAlert(rawBody, epProvider)
 	if err != nil {
@@ -731,7 +740,7 @@ func extractWebhookToken(r *http.Request) string {
 	if strings.HasPrefix(strings.ToLower(hdr), "bearer ") {
 		return strings.TrimSpace(hdr[7:])
 	}
-	return strings.TrimSpace(r.URL.Query().Get("token"))
+	return ""
 }
 
 func extractWebhookSignature(r *http.Request) string {
@@ -872,14 +881,15 @@ func firstString(m map[string]any, keys ...string) string {
 	return ""
 }
 
+// cleanAlertAmount parses non-negative decimal amounts with big.Rat (BUG-5: rejects NaN/Inf, zero float drift).
 func cleanAlertAmount(raw, fallback string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return fallback
 	}
-	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || f < 0 {
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || r.Sign() < 0 {
 		return fallback
 	}
-	return strconv.FormatFloat(f, 'f', 8, 64)
+	return r.FloatString(8)
 }

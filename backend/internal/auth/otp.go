@@ -48,27 +48,53 @@ func NewOTPCode() (code, codeHash string, err error) {
 //  3. Standard TLS/STARTTLS SMTP when SMTP_HOST + SMTP_USER + SMTP_PASS are set
 //  4. Server-side container log fallback on airgapped/local unconfigured installs
 func SendVerificationEmail(toEmail, toName, code string) (bool, error) {
+	return sendOTPEmail(
+		toEmail,
+		toName,
+		code,
+		fmt.Sprintf("MIC verification code: %s", code),
+		"Your My Incurred Cost (MIC) signup verification code is:",
+		"Use this 6-digit verification code to confirm your <strong>My Incurred Cost</strong> account:",
+		"If you did not request an account, you can safely ignore this email.",
+		"Verification",
+	)
+}
+
+// SendPasswordResetEmail delivers a 6-digit password recovery OTP via the same Brevo/Resend/SMTP pipeline (UI-4).
+func SendPasswordResetEmail(toEmail, toName, code string) (bool, error) {
+	return sendOTPEmail(
+		toEmail,
+		toName,
+		code,
+		fmt.Sprintf("MIC password reset code: %s", code),
+		"Your My Incurred Cost (MIC) password reset code is:",
+		"Use this 6-digit code to reset your <strong>My Incurred Cost</strong> password:",
+		"If you did not request a password reset, you can safely ignore this email — your password has not changed.",
+		"Password reset",
+	)
+}
+
+func sendOTPEmail(toEmail, toName, code, subject, plainLead, htmlLead, footerNote, logKind string) (bool, error) {
 	cleanName := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(toName, "\r", ""), "\n", ""))
 	greeting := "Hello,"
 	if cleanName != "" {
 		greeting = fmt.Sprintf("Hello %s,", cleanName)
 	}
 
-	subject := fmt.Sprintf("MIC verification code: %s", code)
 	textBody := strings.Join([]string{
 		greeting,
 		"",
-		"Your My Incurred Cost (MIC) signup verification code is:",
+		plainLead,
 		"",
 		"    " + code,
 		"",
 		"This code expires in 3 minutes.",
-		"If you did not request an account, you can safely ignore this email.",
+		footerNote,
 		"",
 		"MIC — My Incurred Cost",
 	}, "\r\n")
 
-	htmlBody := buildOTPHTML(cleanName, code)
+	htmlBody := buildOTPHTML(cleanName, code, htmlLead, footerNote)
 
 	fromName := strings.TrimSpace(os.Getenv("OTP_FROM_NAME"))
 	if fromName == "" {
@@ -109,7 +135,7 @@ func SendVerificationEmail(toEmail, toName, code string) (bool, error) {
 	}
 
 	if host == "" || user == "" || pass == "" {
-		log.Printf("[MIC-OTP] Verification code for %s: %s (valid for 3m; set BREVO_API_KEY or SMTP_* in .env for live email delivery)", toEmail, code)
+		log.Printf("[MIC-OTP] %s code for %s: %s (valid for 3m; set BREVO_API_KEY or SMTP_* in .env for live email delivery)", logKind, toEmail, code)
 		return false, nil
 	}
 
@@ -257,7 +283,7 @@ func sendViaSMTP(host, port, user, pass, from, fromName, toEmail, subject, body 
 	return true, nil
 }
 
-func buildOTPHTML(cleanName, code string) string {
+func buildOTPHTML(cleanName, code, htmlLead, footerNote string) string {
 	greet := "Hello,"
 	if cleanName != "" {
 		greet = "Hello " + html.EscapeString(cleanName) + ","
@@ -270,14 +296,14 @@ func buildOTPHTML(cleanName, code string) string {
       MI<span style="color:#dc2626;">C</span>
     </div>
     <p style="margin:0 0 12px;font-size:14px;color:#454c54;">%s</p>
-    <p style="margin:0 0 16px;font-size:14px;color:#111315;">Use this 6-digit verification code to confirm your <strong>My Incurred Cost</strong> account:</p>
+    <p style="margin:0 0 16px;font-size:14px;color:#111315;">%s</p>
     <div style="background:#eff1f3;border:1px solid #c2c8d0;border-radius:6px;padding:14px 18px;text-align:center;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:26px;font-weight:700;letter-spacing:0.28em;color:#111315;margin-bottom:16px;">
       %s
     </div>
-    <p style="margin:0;font-size:12.5px;color:#6e7781;">Valid for <strong>3 minutes</strong>. If you did not request this code, you can ignore this email.</p>
+    <p style="margin:0;font-size:12.5px;color:#6e7781;">Valid for <strong>3 minutes</strong>. %s</p>
   </div>
 </body>
-</html>`, greet, html.EscapeString(code))
+</html>`, greet, htmlLead, html.EscapeString(code), html.EscapeString(footerNote))
 }
 
 func sanitizeHeader(s string) string {

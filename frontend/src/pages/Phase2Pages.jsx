@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { CountUp, ShimmerRows, SlidingTabs, ValidTick, useSentState } from '../components/MicroUI';
 
@@ -80,11 +80,14 @@ export function LiveUsageScreen({ sites, navigate, lastCreatedRawKey }) {
     loadUsage();
   }, [loadUsage]);
 
+  const lastAppliedKeyRef = useRef(lastCreatedRawKey || '');
+
   useEffect(() => {
-    if (lastCreatedRawKey && !testForm.site_key) {
+    if (lastCreatedRawKey && lastCreatedRawKey !== lastAppliedKeyRef.current) {
+      lastAppliedKeyRef.current = lastCreatedRawKey;
       setTestForm((prev) => ({ ...prev, site_key: lastCreatedRawKey }));
     }
-  }, [lastCreatedRawKey, testForm.site_key]);
+  }, [lastCreatedRawKey]);
 
   async function handleRunRollup() {
     if (rollingUp) return;

@@ -72,7 +72,7 @@ export function SlidingTabs({ options, value, onChange }) {
 
   return (
     <div
-      className="sliding-tabs"
+      className={`sliding-tabs ${count > 3 ? 'sliding-tabs-grid' : ''}`}
       role="tablist"
       style={{ '--tab-count': count, '--tab-index': activeIdx }}
     >

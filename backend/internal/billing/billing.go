@@ -313,13 +313,19 @@ func FinalizePeriod(ctx context.Context, db *sql.DB, userID, siteID string, peri
 }
 
 // RunRetentionCleanup deletes expired raw usage_events (Rule 9), prunes refresh_snapshots older than 30 days,
-// and prunes hourly usage_rollups older than 13 months per the v4 retention schedule.
+// and prunes hourly usage_rollups older than 13 months across all accounts (background scheduler).
 func RunRetentionCleanup(ctx context.Context, db *sql.DB) (int64, error) {
+	return RunRetentionCleanupForUser(ctx, db, "")
+}
+
+// RunRetentionCleanupForUser enforces Rule 9 retention scoped to one user when filterUserID != "" (BUG-2).
+func RunRetentionCleanupForUser(ctx context.Context, db *sql.DB, filterUserID string) (int64, error) {
 	res, err := db.ExecContext(ctx, `
 		DELETE FROM usage_events e
 		USING sites s, users u
 		WHERE e.site_id = s.id
 		  AND s.user_id = u.id
+		  AND ($1 = '' OR u.id::text = $1)
 		  AND e.rolled_up_at IS NOT NULL
 		  AND e.rolled_up_at < now() - (u.raw_retention_days * interval '1 day')
 		  AND EXISTS (
@@ -335,15 +341,32 @@ func RunRetentionCleanup(ctx context.Context, db *sql.DB) (int64, error) {
 		        AND bt.period_end > e.billing_timestamp
 		        AND bt.status <> 'final'
 		  )
-	`)
+	`, filterUserID)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
 
 	// v4 retention: keep refresh_snapshots for 30 days and hourly rollups for 13 months
-	_, _ = db.ExecContext(ctx, `DELETE FROM refresh_snapshots WHERE taken_at < now() - interval '30 days'`)
-	_, _ = db.ExecContext(ctx, `DELETE FROM usage_rollups WHERE granularity = 'hour' AND bucket_start < now() - interval '13 months'`)
+	if filterUserID != "" {
+		_, _ = db.ExecContext(ctx, `DELETE FROM refresh_snapshots WHERE user_id = $1 AND taken_at < now() - interval '30 days'`, filterUserID)
+		_, _ = db.ExecContext(ctx, `
+			DELETE FROM usage_rollups r
+			USING sites s
+			WHERE r.site_id = s.id
+			  AND s.user_id = $1
+			  AND r.granularity = 'hour'
+			  AND r.bucket_start < now() - interval '13 months'
+		`, filterUserID)
+	} else {
+		_, _ = db.ExecContext(ctx, `DELETE FROM refresh_snapshots WHERE taken_at < now() - interval '30 days'`)
+		_, _ = db.ExecContext(ctx, `DELETE FROM usage_rollups WHERE granularity = 'hour' AND bucket_start < now() - interval '13 months'`)
+		// TB-6: Prune expired sessions, abandoned signup/reset OTP rows, and old acknowledged alerts to prevent DB bloat.
+		_, _ = db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at < now()`)
+		_, _ = db.ExecContext(ctx, `DELETE FROM signup_verifications WHERE expires_at < now() - interval '1 day'`)
+		_, _ = db.ExecContext(ctx, `DELETE FROM password_resets WHERE expires_at < now() - interval '1 day'`)
+		_, _ = db.ExecContext(ctx, `DELETE FROM budget_alerts WHERE acknowledged_at IS NOT NULL AND acknowledged_at < now() - interval '180 days'`)
+	}
 
 	return n, nil
 }

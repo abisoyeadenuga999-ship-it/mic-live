@@ -21,12 +21,24 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 
 -- Pending signup OTP verifications (3-minute TTL + per-email request & guess caps; stores SHA-256 code_hash only)
 CREATE TABLE IF NOT EXISTS signup_verifications (
     email           text PRIMARY KEY,
     name            text NOT NULL DEFAULT '',
     password_hash   text NOT NULL,
+    code_hash       text NOT NULL,
+    expires_at      timestamptz NOT NULL,
+    request_count   integer NOT NULL DEFAULT 1,
+    window_start    timestamptz NOT NULL DEFAULT now(),
+    verify_attempts integer NOT NULL DEFAULT 0,
+    last_sent_at    timestamptz NOT NULL DEFAULT now()
+);
+
+-- Pending password reset OTP verifications (Wave 2 UI-4: 3-minute TTL, hashed code only)
+CREATE TABLE IF NOT EXISTS password_resets (
+    email           text PRIMARY KEY REFERENCES users(email) ON DELETE CASCADE,
     code_hash       text NOT NULL,
     expires_at      timestamptz NOT NULL,
     request_count   integer NOT NULL DEFAULT 1,
@@ -124,6 +136,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
 );
 CREATE INDEX IF NOT EXISTS idx_usage_events_unrolled ON usage_events(site_id, billing_timestamp) WHERE rolled_up_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_usage_events_bucket ON usage_events(site_id, event_type, billing_timestamp);
+CREATE INDEX IF NOT EXISTS idx_usage_events_rolled_up_at ON usage_events(rolled_up_at) WHERE rolled_up_at IS NOT NULL;
 
 -- Phase 2: last hourly rollup run (drives usage_as_of)
 CREATE TABLE IF NOT EXISTS rollup_state (
@@ -177,6 +190,7 @@ CREATE TABLE IF NOT EXISTS billing_totals (
     currency      text NOT NULL DEFAULT 'USD',
     UNIQUE NULLS NOT DISTINCT (site_id, customer_id, period_start)
 );
+CREATE INDEX IF NOT EXISTS idx_billing_totals_site_period_status ON billing_totals(site_id, period_start, status);
 
 -- 11. Refresh Snapshots (Phase 5 sync-to-sync change deltas; site_id = NULL for unallocated)
 CREATE TABLE IF NOT EXISTS refresh_snapshots (
@@ -241,11 +255,30 @@ CREATE TABLE IF NOT EXISTS budget_alerts (
 );
 CREATE INDEX IF NOT EXISTS idx_budget_alerts_user_time ON budget_alerts(user_id, received_at DESC);
 
--- Idempotent constraint upgrade so existing PostgreSQL volumes accept 'cpanel' across all provider tables
+-- Idempotent constraint upgrade (TB-5: skips table locks & scans completely once all 5 tables already allow 'cpanel')
 DO $$
 DECLARE
     r record;
+    already_ok int;
 BEGIN
+    SELECT COUNT(DISTINCT conrelid)
+    INTO already_ok
+    FROM pg_constraint
+    WHERE contype = 'c'
+      AND conrelid IN (
+          'integrations'::regclass,
+          'cloud_costs'::regclass,
+          'crosscheck_rules'::regclass,
+          'webhook_endpoints'::regclass,
+          'budget_alerts'::regclass
+      )
+      AND pg_get_constraintdef(oid) LIKE '%provider%'
+      AND pg_get_constraintdef(oid) LIKE '%cpanel%';
+
+    IF already_ok = 5 THEN
+        RETURN;
+    END IF;
+
     FOR r IN
         SELECT conrelid::regclass::text AS tbl, conname
         FROM pg_constraint

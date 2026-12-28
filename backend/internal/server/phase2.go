@@ -27,18 +27,8 @@ func (s *Server) requireSiteKey(next siteKeyHandler) http.HandlerFunc {
 		}
 		keyHash := auth.HashToken(rawKey)
 
-		// Rate limit per site key: 600 requests/minute
-		now := time.Now()
-		rlKey := "sk:" + keyHash[:16]
-		s.rlMu.Lock()
-		b, ok := s.rlState[rlKey]
-		if !ok || now.After(b.resetAt) {
-			b = rateBucket{count: 0, resetAt: now.Add(1 * time.Minute)}
-		}
-		b.count++
-		s.rlState[rlKey] = b
-		s.rlMu.Unlock()
-		if b.count > 600 {
+		// Rate limit per site key: 600 requests/minute (bounded map — TB-1)
+		if !s.checkRateLimit("sk:"+keyHash[:16], 600, 1*time.Minute) {
 			writeError(w, http.StatusTooManyRequests, "Rate limit exceeded for this site API key")
 			return
 		}
@@ -114,6 +104,10 @@ func (s *Server) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	userID := currentUserID(r)
 	siteID := strings.TrimSpace(r.PathValue("id"))
+	if !isValidUUID(siteID) {
+		writeError(w, http.StatusBadRequest, "Invalid site ID")
+		return
+	}
 
 	var siteName string
 	err := s.db.QueryRowContext(r.Context(), `
@@ -156,6 +150,10 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRevokeAPIKey(w http.ResponseWriter, r *http.Request) {
 	userID := currentUserID(r)
 	keyID := strings.TrimSpace(r.PathValue("id"))
+	if !isValidUUID(keyID) {
+		writeError(w, http.StatusBadRequest, "Invalid API key ID")
+		return
+	}
 
 	res, err := s.db.ExecContext(r.Context(), `
 		UPDATE api_keys k
@@ -326,7 +324,8 @@ func (s *Server) handleIngestBatch(w http.ResponseWriter, r *http.Request, siteI
 // --- Rollup Trigger & Usage Time-Series (User Session Auth) ---
 
 func (s *Server) handleTriggerRollup(w http.ResponseWriter, r *http.Request) {
-	res, err := metering.RunRollup(r.Context(), s.db)
+	userID := currentUserID(r)
+	res, err := metering.RunRollupForUser(r.Context(), s.db, userID)
 	if err != nil {
 		log.Printf("manual rollup failed: %v", err)
 		writeError(w, http.StatusInternalServerError, "Unable to complete usage rollup right now. Please try again.")
@@ -352,6 +351,10 @@ func (s *Server) handleGetUsage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if siteID != "" {
+		if !isValidUUID(siteID) {
+			writeError(w, http.StatusBadRequest, "Invalid site_id")
+			return
+		}
 		var owned bool
 		_ = s.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM sites WHERE id = $1 AND user_id = $2)`, siteID, userID).Scan(&owned)
 		if !owned {
@@ -389,9 +392,18 @@ func (s *Server) handleGetUsage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "'to' must be after 'from'")
 		return
 	}
+	if toUTC.Sub(fromUTC) > 366*24*time.Hour {
+		writeError(w, http.StatusBadRequest, "Date range cannot exceed 366 days")
+		return
+	}
 
 	var usageAsOf sql.NullTime
-	_ = s.db.QueryRowContext(r.Context(), `SELECT last_run_at FROM rollup_state WHERE id = true`).Scan(&usageAsOf)
+	_ = s.db.QueryRowContext(r.Context(), `
+		SELECT COALESCE(
+			(SELECT MAX(e.rolled_up_at) FROM usage_events e JOIN sites s ON s.id = e.site_id WHERE s.user_id = $1),
+			(SELECT last_run_at FROM rollup_state WHERE id = true)
+		)
+	`, userID).Scan(&usageAsOf)
 
 	// Pending raw events not yet rolled up
 	var unrolledCount int64
@@ -428,6 +440,7 @@ func (s *Server) handleGetUsage(w http.ResponseWriter, r *http.Request) {
 		WHERE %s
 		GROUP BY r.bucket_start, r.site_id, s.name, r.event_type
 		ORDER BY r.bucket_start DESC, s.name ASC, r.event_type ASC
+		LIMIT 2000
 	`, whereSQL), args...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to query usage rollups")
@@ -455,16 +468,26 @@ func (s *Server) handleGetUsage(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	// BUG-4: For storage_snapshot across multiple sites, average over time per site first, then SUM across sites.
 	totRows, err := s.db.QueryContext(r.Context(), fmt.Sprintf(`
-		SELECT r.event_type,
-		       MAX(r.unit),
-		       (CASE WHEN r.event_type = 'storage_snapshot' THEN AVG(r.amount) ELSE SUM(r.amount) END)::numeric(20,8)::text,
-		       SUM(r.event_count)::bigint
-		FROM usage_rollups r
-		JOIN sites s ON s.id = r.site_id
-		WHERE %s
-		GROUP BY r.event_type
-		ORDER BY r.event_type ASC
+		WITH per_site AS (
+			SELECT r.site_id,
+			       r.event_type,
+			       MAX(r.unit) AS unit,
+			       (CASE WHEN r.event_type = 'storage_snapshot' THEN AVG(r.amount) ELSE SUM(r.amount) END)::numeric(20,8) AS site_amount,
+			       SUM(r.event_count)::bigint AS site_events
+			FROM usage_rollups r
+			JOIN sites s ON s.id = r.site_id
+			WHERE %s
+			GROUP BY r.site_id, r.event_type
+		)
+		SELECT event_type,
+		       MAX(unit),
+		       SUM(site_amount)::numeric(20,8)::text,
+		       SUM(site_events)::bigint
+		FROM per_site
+		GROUP BY event_type
+		ORDER BY event_type ASC
 	`, whereSQL), args...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to compute usage totals")

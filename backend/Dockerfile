@@ -2,10 +2,12 @@ FROM golang:1.27-alpine AS builder
 RUN apk add --no-cache git
 WORKDIR /src/backend
 
+COPY backend/go.mod backend/go.sum /src/backend/
+RUN go mod download
 COPY backend/ /src/backend/
 COPY db/migrations/001_v4_schema.sql /src/db/migrations/001_v4_schema.sql
 
-RUN go mod tidy && CGO_ENABLED=0 GOOS=linux go build -o /out/mic-api ./cmd/api
+RUN CGO_ENABLED=0 GOOS=linux go build -o /out/mic-api ./cmd/api
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata

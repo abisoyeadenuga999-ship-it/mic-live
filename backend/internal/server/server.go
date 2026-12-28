@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +25,12 @@ import (
 
 type ctxKey string
 
-const userIDKey ctxKey = "user_id"
+const (
+	userIDKey             ctxKey = "user_id"
+	maxRateLimitEntries          = 10000
+	loginFailMaxAttempts         = 5
+	loginFailWindow              = 15 * time.Minute
+)
 
 type rateBucket struct {
 	count   int
@@ -29,24 +38,242 @@ type rateBucket struct {
 }
 
 type Server struct {
-	db             *sql.DB
-	frontendOrigin string
-	mux            *http.ServeMux
+	db                *sql.DB
+	frontendOrigin    string
+	allowedOrigins    map[string]bool
+	allowLocalDevCORS bool
+	trustProxy        bool
+	mux               *http.ServeMux
 
-	rlMu    sync.Mutex
-	rlState map[string]rateBucket
+	rlMu       sync.Mutex
+	rlState    map[string]rateBucket
+	loginFails map[string]rateBucket
 }
 
 func New(db *sql.DB, frontendOrigin string) *Server {
+	allowedOrigins, allowLocal := parseAllowedOrigins(frontendOrigin)
+	trustProxy := strings.EqualFold(strings.TrimSpace(os.Getenv("TRUST_PROXY")), "true") ||
+		strings.TrimSpace(os.Getenv("RENDER")) != ""
+
 	s := &Server{
-		db:             db,
-		frontendOrigin: frontendOrigin,
-		mux:            http.NewServeMux(),
-		rlState:        make(map[string]rateBucket),
+		db:                db,
+		frontendOrigin:    frontendOrigin,
+		allowedOrigins:    allowedOrigins,
+		allowLocalDevCORS: allowLocal,
+		trustProxy:        trustProxy,
+		mux:               http.NewServeMux(),
+		rlState:           make(map[string]rateBucket),
+		loginFails:        make(map[string]rateBucket),
 	}
 	s.registerRoutes()
 	s.registerStaticSPA()
 	return s
+}
+
+// StartMaintenance periodically evicts expired rate-limit and login-lockout entries (TB-1).
+func (s *Server) StartMaintenance(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.evictExpiredRateBuckets(time.Now())
+		}
+	}
+}
+
+func (s *Server) evictExpiredRateBuckets(now time.Time) {
+	s.rlMu.Lock()
+	defer s.rlMu.Unlock()
+	for k, b := range s.rlState {
+		if now.After(b.resetAt) {
+			delete(s.rlState, k)
+		}
+	}
+	for k, b := range s.loginFails {
+		if now.After(b.resetAt) {
+			delete(s.loginFails, k)
+		}
+	}
+}
+
+func (s *Server) checkRateLimit(key string, limit int, window time.Duration) bool {
+	now := time.Now()
+	s.rlMu.Lock()
+	defer s.rlMu.Unlock()
+
+	b, ok := s.rlState[key]
+	if !ok && len(s.rlState) >= maxRateLimitEntries {
+		for k, existing := range s.rlState {
+			if now.After(existing.resetAt) {
+				delete(s.rlState, k)
+			}
+		}
+		// Hard cap even under distributed flood so RAM stays bounded on 512 MB instances.
+		if len(s.rlState) >= maxRateLimitEntries {
+			for k := range s.rlState {
+				delete(s.rlState, k)
+				if len(s.rlState) < maxRateLimitEntries {
+					break
+				}
+			}
+		}
+	}
+	if !ok || now.After(b.resetAt) {
+		b = rateBucket{count: 0, resetAt: now.Add(window)}
+	}
+	b.count++
+	s.rlState[key] = b
+	return b.count <= limit
+}
+
+func parseAllowedOrigins(raw string) (map[string]bool, bool) {
+	origins := make(map[string]bool)
+	allowLocal := false
+	for _, part := range strings.Split(raw, ",") {
+		norm, host, ok := normalizeOrigin(part)
+		if !ok {
+			continue
+		}
+		origins[norm] = true
+		if host == "localhost" || host == "127.0.0.1" {
+			allowLocal = true
+		}
+	}
+	return origins, allowLocal
+}
+
+func normalizeOrigin(raw string) (normalized, hostname string, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", false
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", "", false
+	}
+	return scheme + "://" + strings.ToLower(u.Host), host, true
+}
+
+func isPrivateOrLoopbackIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true
+		}
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+// clientIP resolves the real visitor IP behind trusted reverse proxies like Render or Cloudflare (SEC-3).
+func (s *Server) clientIP(r *http.Request) string {
+	remoteHost, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		remoteHost = strings.TrimSpace(r.RemoteAddr)
+	}
+	remoteIP := net.ParseIP(remoteHost)
+
+	if s.trustProxy || isPrivateOrLoopbackIP(remoteIP) {
+		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+			if ip := net.ParseIP(cf); ip != nil {
+				return ip.String()
+			}
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			var fallbackValid string
+			// Scan right-to-left so client-spoofed leftmost entries cannot bypass rate limiting.
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				ip := net.ParseIP(cand)
+				if ip == nil {
+					continue
+				}
+				fallbackValid = ip.String()
+				if !isPrivateOrLoopbackIP(ip) {
+					return ip.String()
+				}
+			}
+			if fallbackValid != "" {
+				return fallbackValid
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if ip := net.ParseIP(xri); ip != nil {
+				return ip.String()
+			}
+		}
+	}
+
+	if remoteIP != nil {
+		return remoteIP.String()
+	}
+	if remoteHost == "" {
+		return "unknown"
+	}
+	return remoteHost
+}
+
+func (s *Server) isLoginLocked(email string) bool {
+	now := time.Now()
+	s.rlMu.Lock()
+	defer s.rlMu.Unlock()
+	b, ok := s.loginFails[email]
+	if !ok {
+		return false
+	}
+	if now.After(b.resetAt) {
+		delete(s.loginFails, email)
+		return false
+	}
+	return b.count >= loginFailMaxAttempts
+}
+
+func (s *Server) recordLoginFailure(email string) {
+	now := time.Now()
+	s.rlMu.Lock()
+	defer s.rlMu.Unlock()
+	if _, exists := s.loginFails[email]; !exists && len(s.loginFails) >= maxRateLimitEntries {
+		for k, existing := range s.loginFails {
+			if now.After(existing.resetAt) {
+				delete(s.loginFails, k)
+			}
+		}
+		if len(s.loginFails) >= maxRateLimitEntries {
+			for k := range s.loginFails {
+				delete(s.loginFails, k)
+				if len(s.loginFails) < maxRateLimitEntries {
+					break
+				}
+			}
+		}
+	}
+	b, ok := s.loginFails[email]
+	if !ok || now.After(b.resetAt) {
+		b = rateBucket{count: 0, resetAt: now.Add(loginFailWindow)}
+	}
+	b.count++
+	s.loginFails[email] = b
+}
+
+func (s *Server) clearLoginFailures(email string) {
+	s.rlMu.Lock()
+	delete(s.loginFails, email)
+	s.rlMu.Unlock()
 }
 
 func (s *Server) Handler() http.Handler {
@@ -72,6 +299,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/auth/register", s.rateLimitAuth(s.handleRegister))
 	s.mux.HandleFunc("POST /api/auth/register/verify", s.rateLimitAuth(s.handleVerifySignup))
 	s.mux.HandleFunc("POST /api/auth/register/resend", s.rateLimitAuth(s.handleResendSignupCode))
+	s.mux.HandleFunc("POST /api/auth/password/reset-request", s.rateLimitAuth(s.handleRequestPasswordReset))
+	s.mux.HandleFunc("POST /api/auth/password/reset-confirm", s.rateLimitAuth(s.handleConfirmPasswordReset))
 	s.mux.HandleFunc("POST /api/auth/login", s.rateLimitAuth(s.handleLogin))
 	s.mux.HandleFunc("POST /api/auth/logout", s.requireUser(s.handleLogout))
 	s.mux.HandleFunc("GET /api/auth/me", s.requireUser(s.handleMe))
@@ -141,21 +370,8 @@ func (s *Server) withBodyLimit(next http.Handler) http.Handler {
 
 func (s *Server) rateLimitAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ip, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			ip = r.RemoteAddr
-		}
-		now := time.Now()
-		s.rlMu.Lock()
-		b, ok := s.rlState[ip]
-		if !ok || now.After(b.resetAt) {
-			b = rateBucket{count: 0, resetAt: now.Add(1 * time.Minute)}
-		}
-		b.count++
-		s.rlState[ip] = b
-		s.rlMu.Unlock()
-
-		if b.count > 25 {
+		ip := s.clientIP(r)
+		if !s.checkRateLimit("auth:"+ip, 25, 1*time.Minute) {
 			writeError(w, http.StatusTooManyRequests, "Too many attempts. Please wait a minute and try again.")
 			return
 		}
@@ -165,14 +381,20 @@ func (s *Server) rateLimitAuth(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Origin")
 		origin := r.Header.Get("Origin")
-		allowed := s.frontendOrigin
-		if origin != "" && (allowed == "" || origin == allowed || strings.HasPrefix(origin, "http://localhost:")) {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		if origin != "" {
+			if norm, host, ok := normalizeOrigin(origin); ok {
+				allowed := s.allowedOrigins[norm] ||
+					(s.allowLocalDevCORS && strings.HasPrefix(norm, "http://") && (host == "localhost" || host == "127.0.0.1"))
+				if allowed {
+					w.Header().Set("Access-Control-Allow-Origin", norm)
+					w.Header().Set("Access-Control-Allow-Credentials", "true")
+					w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-MIC-Webhook-Token, X-MIC-Signature")
+					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+				}
+			}
 		}
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-MIC-Webhook-Token, X-MIC-Signature")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -218,6 +440,15 @@ func extractBearerOrCookie(r *http.Request) string {
 		return strings.TrimSpace(c.Value)
 	}
 	return ""
+}
+
+func isValidUUID(s string) bool {
+	return phase5UUIDRe.MatchString(strings.TrimSpace(s))
+}
+
+func (s *Server) allowGlobalOTPSend() bool {
+	return s.checkRateLimit("otp:global:hour", 60, 1*time.Hour) &&
+		s.checkRateLimit("otp:global:day", 250, 24*time.Hour)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -395,6 +626,11 @@ func (s *Server) issueSignupOTP(w http.ResponseWriter, r *http.Request, email, n
 		return
 	}
 
+	if !s.allowGlobalOTPSend() {
+		writeError(w, http.StatusTooManyRequests, "Verification email service is temporarily busy. Please try again shortly.")
+		return
+	}
+
 	delivered, err := auth.SendVerificationEmail(email, name, code)
 	if err != nil {
 		log.Printf("SMTP send verification email error for %s: %v", email, err)
@@ -480,7 +716,7 @@ func (s *Server) handleVerifySignup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if auth.HashToken(code) != codeHash {
+	if subtle.ConstantTimeCompare([]byte(auth.HashToken(code)), []byte(codeHash)) != 1 {
 		attempts++
 		_, _ = tx.ExecContext(r.Context(), `UPDATE signup_verifications SET verify_attempts = $2 WHERE email = $1`, email, attempts)
 		_ = tx.Commit()
@@ -530,6 +766,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(req.Email))
+	if email != "" && s.isLoginLocked(email) {
+		writeError(w, http.StatusTooManyRequests, "Too many failed login attempts for this account. Please wait 15 minutes and try again.")
+		return
+	}
 
 	var userID, pwHash, name string
 	var retentionDays int
@@ -540,11 +780,264 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		WHERE email = $1
 	`, email).Scan(&userID, &pwHash, &name, &retentionDays, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) || err != nil || !auth.CheckPassword(pwHash, req.Password) {
+		if email != "" {
+			s.recordLoginFailure(email)
+		}
 		writeError(w, http.StatusUnauthorized, "Invalid email or password")
 		return
 	}
+	if email != "" {
+		s.clearLoginFailures(email)
+	}
 
 	s.issueSessionResponse(w, r, userID, email, name, retentionDays, createdAt, http.StatusOK)
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+// POST /api/auth/password/reset-request — Sends a 3-minute 6-digit reset OTP via Brevo/Resend/SMTP (UI-4).
+// Always returns 202 Accepted for valid email syntax so account existence cannot be enumerated.
+func (s *Server) handleRequestPasswordReset(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email string `json:"email"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	parts := strings.Split(email, "@")
+	if len(parts) != 2 || parts[0] == "" || !strings.Contains(parts[1], ".") {
+		writeError(w, http.StatusBadRequest, "Enter a valid email address")
+		return
+	}
+
+	var name string
+	err := s.db.QueryRowContext(r.Context(), `SELECT name FROM users WHERE email = $1`, email).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"reset_sent":         true,
+			"email":              email,
+			"expires_in_seconds": int(auth.OTPTTL.Seconds()),
+			"cooldown_seconds":   int(auth.OTPResendCooldown.Seconds()),
+		})
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to start password recovery right now")
+		return
+	}
+
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to start password recovery")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC()
+	var reqCount int
+	var windowStart, lastSentAt time.Time
+	err = tx.QueryRowContext(r.Context(), `
+		SELECT request_count, window_start, last_sent_at
+		FROM password_resets
+		WHERE email = $1
+		FOR UPDATE
+	`, email).Scan(&reqCount, &windowStart, &lastSentAt)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		windowStart = now
+		reqCount = 1
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to check reset status")
+		return
+	} else if now.Sub(windowStart) < auth.OTPRequestWindow {
+		if reqCount >= auth.OTPMaxRequests {
+			waitMin := int((auth.OTPRequestWindow - now.Sub(windowStart)).Minutes()) + 1
+			if waitMin < 1 {
+				waitMin = 1
+			}
+			writeError(w, http.StatusTooManyRequests, fmt.Sprintf("Reset code limit reached (%d requests). Try again in %d minute(s).", auth.OTPMaxRequests, waitMin))
+			return
+		}
+		if now.Sub(lastSentAt) < auth.OTPResendCooldown {
+			waitSec := int((auth.OTPResendCooldown - now.Sub(lastSentAt)).Seconds()) + 1
+			if waitSec < 1 {
+				waitSec = 1
+			}
+			writeError(w, http.StatusTooManyRequests, fmt.Sprintf("Please wait %ds before requesting another reset code.", waitSec))
+			return
+		}
+		reqCount++
+	} else {
+		windowStart = now
+		reqCount = 1
+	}
+
+	code, codeHash, err := auth.NewOTPCode()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to generate reset code")
+		return
+	}
+	expiresAt := now.Add(auth.OTPTTL)
+
+	_, err = tx.ExecContext(r.Context(), `
+		INSERT INTO password_resets
+			(email, code_hash, expires_at, request_count, window_start, verify_attempts, last_sent_at)
+		VALUES ($1, $2, $3, $4, $5, 0, $6)
+		ON CONFLICT (email) DO UPDATE SET
+			code_hash       = EXCLUDED.code_hash,
+			expires_at      = EXCLUDED.expires_at,
+			request_count   = EXCLUDED.request_count,
+			window_start    = EXCLUDED.window_start,
+			verify_attempts = 0,
+			last_sent_at    = EXCLUDED.last_sent_at
+	`, email, codeHash, expiresAt, reqCount, windowStart, now)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to save reset code")
+		return
+	}
+
+	if !s.allowGlobalOTPSend() {
+		writeError(w, http.StatusTooManyRequests, "Password reset email service is temporarily busy. Please try again shortly.")
+		return
+	}
+
+	delivered, err := auth.SendPasswordResetEmail(email, name, code)
+	if err != nil {
+		log.Printf("password reset email error for %s: %v", email, err)
+		writeError(w, http.StatusBadGateway, "Unable to send password reset email right now. Please try again.")
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to finalize password reset request")
+		return
+	}
+
+	deliveryMode := "local_log"
+	if delivered {
+		deliveryMode = "smtp"
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"reset_sent":         true,
+		"email":              email,
+		"expires_in_seconds": int(auth.OTPTTL.Seconds()),
+		"cooldown_seconds":   int(auth.OTPResendCooldown.Seconds()),
+		"requests_remaining": auth.OTPMaxRequests - reqCount,
+		"max_requests":       auth.OTPMaxRequests,
+		"delivery":           deliveryMode,
+	})
+}
+
+// POST /api/auth/password/reset-confirm — Verifies the 6-digit OTP, updates the password, and revokes all active sessions.
+func (s *Server) handleConfirmPasswordReset(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email       string `json:"email"`
+		Code        string `json:"code"`
+		NewPassword string `json:"new_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	code := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(req.Code, " ", ""), "-", ""))
+	if email == "" || len(code) != 6 {
+		writeError(w, http.StatusBadRequest, "Enter the 6-digit reset code")
+		return
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] < '0' || code[i] > '9' {
+			writeError(w, http.StatusBadRequest, "Reset code must contain 6 digits")
+			return
+		}
+	}
+	if len(req.NewPassword) < 8 {
+		writeError(w, http.StatusBadRequest, "New password must be at least 8 characters")
+		return
+	}
+
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to verify reset code right now")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var codeHash string
+	var expiresAt time.Time
+	var attempts int
+	err = tx.QueryRowContext(r.Context(), `
+		SELECT code_hash, expires_at, verify_attempts
+		FROM password_resets
+		WHERE email = $1
+		FOR UPDATE
+	`, email).Scan(&codeHash, &expiresAt, &attempts)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusBadRequest, "No active reset code found for this email. Request a new code.")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to verify reset code")
+		return
+	}
+
+	if time.Now().UTC().After(expiresAt) {
+		writeError(w, http.StatusGone, "Reset code expired (3-minute limit). Request a new code.")
+		return
+	}
+	if attempts >= auth.OTPMaxVerifyAttempts {
+		writeError(w, http.StatusTooManyRequests, "Too many incorrect attempts. Request a new reset code.")
+		return
+	}
+
+	if subtle.ConstantTimeCompare([]byte(auth.HashToken(code)), []byte(codeHash)) != 1 {
+		attempts++
+		_, _ = tx.ExecContext(r.Context(), `UPDATE password_resets SET verify_attempts = $2 WHERE email = $1`, email, attempts)
+		_ = tx.Commit()
+		left := auth.OTPMaxVerifyAttempts - attempts
+		if left <= 0 {
+			writeError(w, http.StatusTooManyRequests, "Too many incorrect attempts. Request a new reset code.")
+			return
+		}
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("Incorrect reset code (%d attempt(s) remaining).", left))
+		return
+	}
+
+	newHash, err := auth.HashPassword(req.NewPassword)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to hash new password")
+		return
+	}
+
+	var userID string
+	if err := tx.QueryRowContext(r.Context(), `
+		UPDATE users SET password_hash = $2 WHERE email = $1 RETURNING id
+	`, email, newHash).Scan(&userID); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to update password")
+		return
+	}
+	if _, err := tx.ExecContext(r.Context(), `DELETE FROM sessions WHERE user_id = $1`, userID); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to revoke existing sessions")
+		return
+	}
+	if _, err := tx.ExecContext(r.Context(), `DELETE FROM password_resets WHERE email = $1`, email); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to finalize password reset")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to commit password reset")
+		return
+	}
+
+	s.clearLoginFailures(email)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "password_reset"})
 }
 
 func (s *Server) issueSessionResponse(
@@ -575,11 +1068,11 @@ func (s *Server) issueSessionResponse(
 		Path:     "/",
 		Expires:  expiresAt,
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 
 	writeJSON(w, statusCode, map[string]any{
-		"token": rawToken,
 		"user": map[string]any{
 			"id":                 userID,
 			"email":              email,
@@ -601,6 +1094,8 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
 	})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 }
@@ -703,11 +1198,28 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update password and revoke all other sessions
+	// Update password and revoke all other sessions atomically (SEC-6)
 	rawToken := extractBearerOrCookie(r)
 	keepHash := auth.HashToken(rawToken)
-	_, _ = s.db.ExecContext(r.Context(), `UPDATE users SET password_hash = $2 WHERE id = $1`, userID, newHash)
-	_, _ = s.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE user_id = $1 AND token_hash != $2`, userID, keepHash)
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to update password")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(r.Context(), `UPDATE users SET password_hash = $2 WHERE id = $1`, userID, newHash); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to save new password")
+		return
+	}
+	if _, err := tx.ExecContext(r.Context(), `DELETE FROM sessions WHERE user_id = $1 AND token_hash != $2`, userID, keepHash); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to revoke other sessions")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to commit password update")
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "password_updated"})
 }
@@ -724,6 +1236,8 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
 	})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "account_deleted"})
 }
@@ -805,7 +1319,7 @@ func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 		SET site_id = $1
 		WHERE user_id = $2
 		  AND site_id IS NULL
-		  AND tags ->> $3 = $4
+		  AND LOWER(tags ->> $3) = LOWER($4)
 	`, id, userID, tagKey, tagVal)
 
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -819,7 +1333,11 @@ func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 	userID := currentUserID(r)
-	siteID := r.PathValue("id")
+	siteID := strings.TrimSpace(r.PathValue("id"))
+	if !isValidUUID(siteID) {
+		writeError(w, http.StatusBadRequest, "Invalid site ID")
+		return
+	}
 	res, err := s.db.ExecContext(r.Context(), `
 		DELETE FROM sites WHERE id = $1 AND user_id = $2
 	`, siteID, userID)
@@ -845,7 +1363,20 @@ type createIntegrationRequest struct {
 }
 
 var forbiddenSecretKeys = []string{
-	"secret_access_key", "aws_secret", "private_key", "password", "access_token", "api_secret",
+	"secret_access_key", "aws_secret", "private_key", "password", "access_token", "api_secret", "client_secret", "api_key",
+}
+
+// SEC-9: Detect common raw API keys/secrets accidentally pasted into metadata fields.
+var rawSecretValueRe = regexp.MustCompile(`(?i)(AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|xkeysib-[A-Za-z0-9\-]+|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|re_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|-----BEGIN\s+[A-Z ]*PRIVATE KEY-----)`)
+
+func containsForbiddenSecret(rawCfg string) bool {
+	lowerCfg := strings.ToLower(rawCfg)
+	for _, bad := range forbiddenSecretKeys {
+		if strings.Contains(lowerCfg, bad) {
+			return true
+		}
+	}
+	return rawSecretValueRe.MatchString(rawCfg)
 }
 
 func (s *Server) handleCreateIntegration(w http.ResponseWriter, r *http.Request) {
@@ -864,12 +1395,9 @@ func (s *Server) handleCreateIntegration(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	lowerCfg := strings.ToLower(string(req.Config))
-	for _, bad := range forbiddenSecretKeys {
-		if strings.Contains(lowerCfg, bad) {
-			writeError(w, http.StatusBadRequest, "Secret keys cannot be saved in PostgreSQL. Provide only non-secret provider metadata and a secret_ref (env:VAR_NAME).")
-			return
-		}
+	if containsForbiddenSecret(string(req.Config)) {
+		writeError(w, http.StatusBadRequest, "Secret keys cannot be saved in PostgreSQL. Provide only non-secret provider metadata and store tokens in .env (Rule 7).")
+		return
 	}
 
 	var cleanCfgObj any
@@ -922,6 +1450,12 @@ func (s *Server) handleCreateIntegration(w http.ResponseWriter, r *http.Request)
 				writeError(w, http.StatusBadRequest, "cPanel requires cpanel_host and cpanel_username")
 				return
 			}
+			cleanHost, hostErr := providers.ValidateCPanelHost(pCfg.CPanelHost)
+			if hostErr != nil {
+				writeError(w, http.StatusBadRequest, hostErr.Error())
+				return
+			}
+			pCfg.CPanelHost = cleanHost
 			defaultAuth = "token"
 		case "gcp":
 			if pCfg.ProjectID == "" || pCfg.BigQueryDataset == "" || pCfg.BillingTable == "" {
@@ -932,6 +1466,11 @@ func (s *Server) handleCreateIntegration(w http.ResponseWriter, r *http.Request)
 		case "azure":
 			if pCfg.SubscriptionID == "" {
 				writeError(w, http.StatusBadRequest, "Azure requires subscription_id")
+				return
+			}
+			isDemoSub := strings.HasPrefix(strings.ToLower(pCfg.SubscriptionID), "00000000-0000-0000-0000-")
+			if !isDemoSub && (pCfg.TenantID == "" || pCfg.ClientID == "") {
+				writeError(w, http.StatusBadRequest, "Azure requires subscription_id, tenant_id, and client_id")
 				return
 			}
 			defaultAuth = "oauth"
@@ -970,14 +1509,13 @@ func (s *Server) handleCreateIntegration(w http.ResponseWriter, r *http.Request)
 	if interval > 168 {
 		interval = 168
 	}
+	expectedRef := providers.DefaultSecretRef(provider)
 	secretRef := strings.TrimSpace(req.SecretRef)
-	if secretRef == "" {
-		secretRef = providers.DefaultSecretRef(provider)
-	}
-	if !strings.HasPrefix(secretRef, "env:") {
-		writeError(w, http.StatusBadRequest, "secret_ref must use env:<VAR_NAME> format (Rule 7)")
+	if secretRef != "" && secretRef != expectedRef {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("secret_ref for %s must be %s (Rule 7)", provider, expectedRef))
 		return
 	}
+	secretRef = expectedRef
 
 	cleanCfg, _ := json.Marshal(cleanCfgObj)
 
@@ -1036,7 +1574,7 @@ func (s *Server) handleListIntegrations(w http.ResponseWriter, r *http.Request) 
 
 		friendlyErr := ""
 		if strings.TrimSpace(lastErr) != "" {
-			friendlyErr = "Cloud sync could not verify billing access. Check your read-only Role ARN and External ID."
+			friendlyErr = friendlyProviderSyncError(provider)
 		}
 
 		list = append(list, map[string]any{
@@ -1075,7 +1613,11 @@ func (s *Server) handleSyncIntegration(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteIntegration(w http.ResponseWriter, r *http.Request) {
 	userID := currentUserID(r)
-	integrationID := r.PathValue("id")
+	integrationID := strings.TrimSpace(r.PathValue("id"))
+	if !isValidUUID(integrationID) {
+		writeError(w, http.StatusBadRequest, "Invalid integration ID")
+		return
+	}
 
 	res, err := s.db.ExecContext(r.Context(), `
 		DELETE FROM integrations WHERE id = $1 AND user_id = $2
@@ -1116,11 +1658,24 @@ func (s *Server) handleCurrentCosts(w http.ResponseWriter, r *http.Request) {
 	_ = s.db.QueryRowContext(r.Context(), `SELECT last_run_at FROM rollup_state WHERE id = true`).Scan(&usageAsOf)
 
 	if siteFilter != "" {
+		if !strings.EqualFold(siteFilter, "unallocated") && !isValidUUID(siteFilter) {
+			writeError(w, http.StatusBadRequest, "Invalid site_id")
+			return
+		}
 		s.handleSingleSiteCurrentCost(w, r, userID, siteFilter, monthStart, nextMonthStart, costAsOf, lastSyncedAt, usageAsOf)
 		return
 	}
 
-	siteRows, err := s.db.QueryContext(r.Context(), `
+	// BUG-8: Run all three ledger aggregation queries inside one REPEATABLE READ snapshot
+	// so allocated + unallocated always reconciles to total_cloud_cost even during a live sync.
+	tx, err := s.db.BeginTx(r.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to read cost ledger")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	siteRows, err := tx.QueryContext(r.Context(), `
 		SELECT s.id,
 		       s.name,
 		       s.cloud_tag_key,
@@ -1163,8 +1718,9 @@ func (s *Server) handleCurrentCosts(w http.ResponseWriter, r *http.Request) {
 		siteIndex[item.SiteID] = len(sitesOut)
 		sitesOut = append(sitesOut, item)
 	}
+	siteRows.Close()
 
-	svcRows, err := s.db.QueryContext(r.Context(), `
+	svcRows, err := tx.QueryContext(r.Context(), `
 		SELECT site_id, service, COALESCE(SUM(cost_usd), 0)::numeric(20,8)::text
 		FROM cloud_costs
 		WHERE user_id = $1 AND usage_start >= $2 AND usage_start < $3
@@ -1193,9 +1749,10 @@ func (s *Server) handleCurrentCosts(w http.ResponseWriter, r *http.Request) {
 			unallocatedServices = append(unallocatedServices, serviceCost{Service: svc, CostUSD: amt})
 		}
 	}
+	svcRows.Close()
 
 	var totalUSD, allocatedUSD, unallocatedUSD string
-	err = s.db.QueryRowContext(r.Context(), `
+	err = tx.QueryRowContext(r.Context(), `
 		SELECT
 			COALESCE(SUM(cost_usd), 0)::numeric(20,8)::text,
 			COALESCE(SUM(cost_usd) FILTER (WHERE site_id IS NOT NULL), 0)::numeric(20,8)::text,
@@ -1207,6 +1764,7 @@ func (s *Server) handleCurrentCosts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Failed to compute exact totals")
 		return
 	}
+	_ = tx.Commit()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"currency":               "USD",
@@ -1239,6 +1797,10 @@ func (s *Server) handleDailyCosts(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(siteFilter, "unallocated") {
 		whereClause += " AND site_id IS NULL"
 	} else if siteFilter != "" {
+		if !isValidUUID(siteFilter) {
+			writeError(w, http.StatusBadRequest, "Invalid site_id")
+			return
+		}
 		whereClause += " AND site_id = $4"
 		args = append(args, siteFilter)
 	}
@@ -1402,6 +1964,25 @@ func (s *Server) handleSingleSiteCurrentCost(
 		"usage_as_of":    nullableTime(usageAsOf),
 		"last_synced_at": nullableTime(lastSyncedAt),
 	})
+}
+
+func friendlyProviderSyncError(provider string) string {
+	switch provider {
+	case "aws":
+		return "AWS sync could not verify billing access. Check your read-only Role ARN, External ID, and Cost Explorer permissions."
+	case "cpanel":
+		return "cPanel sync could not reach UAPI (:2083). Check your HTTPS host, username, and CPANEL_API_TOKEN."
+	case "vercel":
+		return "Vercel sync could not read billing charges. Check your Team ID and VERCEL_API_TOKEN permissions."
+	case "cloudflare":
+		return "Cloudflare sync could not read account billing history. Check your Account ID and CLOUDFLARE_API_TOKEN (Account Billing Read)."
+	case "gcp":
+		return "GCP sync could not query BigQuery billing export. Check your Project ID, dataset/table names, and GCP_ACCESS_TOKEN."
+	case "azure":
+		return "Azure sync could not query Cost Management. Check Subscription ID, Tenant ID, Client ID, and AZURE_CLIENT_SECRET."
+	default:
+		return "Cloud sync could not verify provider billing access. Check your read-only credentials and try again."
+	}
 }
 
 func nullableTime(nt sql.NullTime) any {

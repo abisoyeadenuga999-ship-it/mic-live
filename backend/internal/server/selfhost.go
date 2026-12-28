@@ -7,12 +7,20 @@ import (
 	"strings"
 )
 
-// withSecurityHeaders enforces zero external referrer leakage and strict MIME/frame hardening.
+// withSecurityHeaders enforces zero external referrer leakage, CSP, HSTS (on HTTPS), and MIME/frame hardening (SEC-8).
 func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+		w.Header().Set(
+			"Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
+		)
+		if isHTTPSRequest(r) {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -49,7 +57,7 @@ func (s *Server) registerStaticSPA() {
 		rel := strings.TrimPrefix(filepath.Clean(r.URL.Path), "/")
 		if rel != "" && rel != "." {
 			candidate := filepath.Join(absRoot, rel)
-			if strings.HasPrefix(candidate, absRoot) {
+			if strings.HasPrefix(candidate, absRoot+string(filepath.Separator)) {
 				if st, statErr := os.Stat(candidate); statErr == nil && !st.IsDir() {
 					if strings.HasPrefix(rel, "assets/") || strings.HasPrefix(rel, "fonts/") {
 						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")

@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -37,15 +39,19 @@ func main() {
 	}
 	log.Println("PostgreSQL 15+ v4 schema verified")
 
-	go runScheduledCloudAutoSync(ctx, conn)
+	go runScheduledCloudAutoSync(ctx, conn, dbURL)
 	go runHourlyUsageRollup(ctx, conn)
 	go runDailyRetentionCleanup(ctx, conn)
 
 	srv := server.New(conn, frontendOrigin)
+	go srv.StartMaintenance(ctx)
 	httpServer := &http.Server{
 		Addr:              ":" + port,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
@@ -55,15 +61,32 @@ func main() {
 		_ = httpServer.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("MIC v4 Phase 5 API listening on http://localhost:%s", port)
+	log.Printf("MIC v4 Phase 6 API listening on http://localhost:%s", port)
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("http server stopped: %v", err)
 	}
 }
 
-// runScheduledCloudAutoSync checks every 15 minutes for active cloud integrations (AWS, GCP, Azure, Cloudflare, Vercel) due for sync.
-func runScheduledCloudAutoSync(ctx context.Context, conn *sql.DB) {
-	ticker := time.NewTicker(15 * time.Minute)
+// syncPollInterval selects a Neon-friendly cloud sync cadence (TB-2):
+// defaults to 6h on Render/Neon serverless Postgres so idle DB compute scales to zero,
+// or 60m on local/self-hosted Postgres, overridable via SYNC_POLL_INTERVAL_MINUTES.
+func syncPollInterval(dbURL string) time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("SYNC_POLL_INTERVAL_MINUTES")); raw != "" {
+		if mins, err := strconv.Atoi(raw); err == nil && mins >= 5 {
+			return time.Duration(mins) * time.Minute
+		}
+	}
+	if strings.TrimSpace(os.Getenv("RENDER")) != "" || strings.Contains(strings.ToLower(dbURL), "neon.tech") {
+		return 6 * time.Hour
+	}
+	return 1 * time.Hour
+}
+
+// runScheduledCloudAutoSync periodically checks for active cloud integrations due for sync.
+func runScheduledCloudAutoSync(ctx context.Context, conn *sql.DB, dbURL string) {
+	interval := syncPollInterval(dbURL)
+	log.Printf("cloud auto-sync scheduler interval: %s", interval)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -117,19 +140,26 @@ func syncDueIntegrations(ctx context.Context, conn *sql.DB) {
 	}
 }
 
-// runHourlyUsageRollup folds unrolled raw usage_events into hour/day/month usage_rollups every hour.
+// runHourlyUsageRollup folds unrolled raw usage_events into hour/day/month usage_rollups every hour,
+// skipping database writes completely during idle hours when no new events arrived (TB-2).
 func runHourlyUsageRollup(ctx context.Context, conn *sql.DB) {
 	runOnce := func() {
+		if !metering.ConsumeEventsPending() {
+			return
+		}
 		rCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 		res, err := metering.RunRollup(rCtx, conn)
 		if err != nil {
+			metering.MarkEventsPending()
 			log.Printf("hourly usage rollup error: %v", err)
-		} else if res.EventsRolled > 0 {
-			log.Printf("hourly usage rollup folded %d event(s)", res.EventsRolled)
+			return
 		}
-		if _, err := billing.RecomputeOpenTotals(rCtx, conn, ""); err != nil {
-			log.Printf("hourly billing totals recompute error: %v", err)
+		if res.EventsRolled > 0 {
+			log.Printf("hourly usage rollup folded %d event(s)", res.EventsRolled)
+			if _, err := billing.RecomputeOpenTotals(rCtx, conn, ""); err != nil {
+				log.Printf("hourly billing totals recompute error: %v", err)
+			}
 		}
 	}
 

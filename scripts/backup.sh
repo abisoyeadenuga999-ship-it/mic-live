@@ -14,6 +14,19 @@ DB_USER="${POSTGRES_USER:-mic}"
 DB_NAME="${POSTGRES_DB:-mic}"
 mkdir -p backups
 OUT_FILE="backups/mic-$(date -u +%Y%m%d-%H%M%SZ).sql.gz"
+TMP_SQL="${OUT_FILE%.gz}.tmp"
 
-docker exec "$CONTAINER" pg_dump -U "$DB_USER" -d "$DB_NAME" --clean --if-exists | gzip > "$OUT_FILE"
+cleanup() {
+  rm -f "$TMP_SQL"
+}
+trap cleanup EXIT INT TERM
+
+# TB-7: Verify pg_dump succeeds with non-empty SQL before compressing (POSIX sh has no pipefail)
+docker exec "$CONTAINER" pg_dump -U "$DB_USER" -d "$DB_NAME" --clean --if-exists > "$TMP_SQL"
+if [ ! -s "$TMP_SQL" ]; then
+  echo "[MIC] ERROR: pg_dump produced an empty backup file." >&2
+  exit 1
+fi
+gzip -c "$TMP_SQL" > "$OUT_FILE"
+rm -f "$TMP_SQL"
 echo "[MIC] Database backup saved to: $OUT_FILE"

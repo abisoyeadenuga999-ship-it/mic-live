@@ -7,13 +7,15 @@ COPY frontend/ ./
 ENV VITE_API_BASE_URL=""
 RUN npm run build
 
-# Stage 2: Compile static Go API + SPA server binary
+# Stage 2: Compile static Go API + SPA server binary (TB-4: pinned go.mod + go.sum)
 FROM golang:1.27-alpine AS api-builder
 RUN apk add --no-cache git
 WORKDIR /src/backend
+COPY backend/go.mod backend/go.sum /src/backend/
+RUN go mod download
 COPY backend/ /src/backend/
 COPY db/migrations/001_v4_schema.sql /src/db/migrations/001_v4_schema.sql
-RUN go mod tidy && CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/mic-api ./cmd/api
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/mic-api ./cmd/api
 
 # Stage 3: Minimal non-root self-hosted runtime (serves both SPA and /api on port 8080)
 FROM alpine:3.21

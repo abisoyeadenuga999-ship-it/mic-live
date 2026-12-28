@@ -15,5 +15,5 @@ fi
 DB_USER="${POSTGRES_USER:-mic}"
 DB_NAME="${POSTGRES_DB:-mic}"
 
-gunzip -c "$1" | docker exec -i "$CONTAINER" psql -U "$DB_USER" -d "$DB_NAME"
+gunzip -c "$1" | docker exec -i "$CONTAINER" psql -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME"
 echo "[MIC] Restored backup from: $1"

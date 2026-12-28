@@ -8,8 +8,25 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+// pendingRollupEvents tracks whether new raw events arrived since the last rollup (TB-2).
+// Starts true so any pre-existing unrolled events are folded once on boot, then skips idle DB wakes.
+var pendingRollupEvents atomic.Bool
+
+func init() {
+	pendingRollupEvents.Store(true)
+}
+
+func MarkEventsPending() {
+	pendingRollupEvents.Store(true)
+}
+
+func ConsumeEventsPending() bool {
+	return pendingRollupEvents.Swap(false)
+}
 
 // Canonical unit per event type. Enforced at ingestion so rollups never mix units.
 var AllowedUnits = map[string]string{
@@ -130,6 +147,9 @@ func Insert(ctx context.Context, q querier, siteID, userID string, ev Event, rec
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}
+	if err == nil {
+		MarkEventsPending()
+	}
 	return false, err
 }
 
@@ -138,10 +158,16 @@ type RollupResult struct {
 	RanAt        time.Time `json:"ran_at"`
 }
 
-// RunRollup marks unrolled events and folds them into hour -> day -> month rollups in one transaction.
+// RunRollup folds unrolled raw usage_events across all accounts (used by the background scheduler).
+func RunRollup(ctx context.Context, db *sql.DB) (*RollupResult, error) {
+	return RunRollupForUser(ctx, db, "")
+}
+
+// RunRollupForUser marks unrolled events (optionally scoped to a single userID — BUG-2) and folds them
+// into hour -> day -> month rollups in one transaction without blocking unrelated tenants.
 // Additive types (bandwidth, api_call, page_view, compute) are summed incrementally, so expired raw rows
 // never shrink a rollup. storage_snapshot is a time-weighted average (Rule 5), recomputed per touched hour.
-func RunRollup(ctx context.Context, db *sql.DB) (*RollupResult, error) {
+func RunRollupForUser(ctx context.Context, db *sql.DB, filterUserID string) (*RollupResult, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -149,27 +175,48 @@ func RunRollup(ctx context.Context, db *sql.DB) (*RollupResult, error) {
 	defer func() { _ = tx.Rollback() }()
 
 	ranAt := time.Now().UTC()
-	setup := []string{
-		`SET LOCAL TIME ZONE 'UTC'`,
-		`SELECT pg_advisory_xact_lock(424242)`,
-		`CREATE TEMP TABLE rollup_batch (
-			site_id uuid, customer_id uuid, event_type text, unit text, bucket timestamptz, amount numeric(20,8)
-		) ON COMMIT DROP`,
+	if _, err := tx.ExecContext(ctx, `SET LOCAL TIME ZONE 'UTC'`); err != nil {
+		return nil, fmt.Errorf("rollup setup tz: %w", err)
 	}
-	for _, q := range setup {
-		if _, err := tx.ExecContext(ctx, q); err != nil {
-			return nil, fmt.Errorf("rollup setup: %w", err)
+	if filterUserID != "" {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(424242, hashtext($1))`, filterUserID); err != nil {
+			return nil, fmt.Errorf("rollup setup lock: %w", err)
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(424242)`); err != nil {
+			return nil, fmt.Errorf("rollup setup lock: %w", err)
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE rollup_batch (
+		site_id uuid, customer_id uuid, event_type text, unit text, bucket timestamptz, amount numeric(20,8)
+	) ON COMMIT DROP`); err != nil {
+		return nil, fmt.Errorf("rollup setup temp: %w", err)
+	}
 
-	res, err := tx.ExecContext(ctx, `
-		WITH marked AS (
-			UPDATE usage_events SET rolled_up_at = $1
-			WHERE rolled_up_at IS NULL
-			RETURNING site_id, customer_id, event_type, unit, date_trunc('hour', billing_timestamp), amount
-		)
-		INSERT INTO rollup_batch SELECT * FROM marked
-	`, ranAt)
+	var res sql.Result
+	if filterUserID != "" {
+		res, err = tx.ExecContext(ctx, `
+			WITH marked AS (
+				UPDATE usage_events e
+				SET rolled_up_at = $1
+				FROM sites s
+				WHERE e.site_id = s.id
+				  AND s.user_id = $2
+				  AND e.rolled_up_at IS NULL
+				RETURNING e.site_id, e.customer_id, e.event_type, e.unit, date_trunc('hour', e.billing_timestamp), e.amount
+			)
+			INSERT INTO rollup_batch SELECT * FROM marked
+		`, ranAt, filterUserID)
+	} else {
+		res, err = tx.ExecContext(ctx, `
+			WITH marked AS (
+				UPDATE usage_events SET rolled_up_at = $1
+				WHERE rolled_up_at IS NULL
+				RETURNING site_id, customer_id, event_type, unit, date_trunc('hour', billing_timestamp), amount
+			)
+			INSERT INTO rollup_batch SELECT * FROM marked
+		`, ranAt)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("mark events: %w", err)
 	}
@@ -219,11 +266,13 @@ func RunRollup(ctx context.Context, db *sql.DB) (*RollupResult, error) {
 		}
 	}
 
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO rollup_state (id, last_run_at) VALUES (true, $1)
-		ON CONFLICT (id) DO UPDATE SET last_run_at = EXCLUDED.last_run_at
-	`, ranAt); err != nil {
-		return nil, fmt.Errorf("record rollup run: %w", err)
+	if filterUserID == "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO rollup_state (id, last_run_at) VALUES (true, $1)
+			ON CONFLICT (id) DO UPDATE SET last_run_at = EXCLUDED.last_run_at
+		`, ranAt); err != nil {
+			return nil, fmt.Errorf("record rollup run: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err

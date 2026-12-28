@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { api, checkDisposableEmail, setStoredToken } from '../api/client';
+import { api, checkDisposableEmail } from '../api/client';
 import { CountUp, ValidTick, useScrollReveal } from '../components/MicroUI';
 
 const isEmailSyntaxValid = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test((v || '').trim());
@@ -484,7 +484,6 @@ export function LoginPage({ navigate, onAuthenticated }) {
     setBusy(true);
     try {
       const res = await api.login(form);
-      setStoredToken(res.token);
       await onAuthenticated(res.user);
       navigate('/app');
     } catch (err) {
@@ -577,6 +576,8 @@ export function RegisterPage({ navigate, onAuthenticated }) {
   const [form, setForm] = useState({ name: '', email: '', password: '' });
   const [otpStep, setOtpStep] = useState(null);
   const [code, setCode] = useState('');
+  const [expiresAtMs, setExpiresAtMs] = useState(0);
+  const [cooldownUntilMs, setCooldownUntilMs] = useState(0);
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [cooldownLeft, setCooldownLeft] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -586,14 +587,24 @@ export function RegisterPage({ navigate, onAuthenticated }) {
 
   const isDisposable = checkDisposableEmail(form.email);
 
+  // UI-2: Wall-clock countdown so switching apps on mobile (to read email) never freezes the 3m timer.
   useEffect(() => {
     if (!otpStep) return undefined;
-    const timer = setInterval(() => {
-      setSecondsLeft((s) => (s > 0 ? s - 1 : 0));
-      setCooldownLeft((c) => (c > 0 ? c - 1 : 0));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [otpStep]);
+    const syncTimers = () => {
+      const now = Date.now();
+      setSecondsLeft(Math.max(0, Math.ceil((expiresAtMs - now) / 1000)));
+      setCooldownLeft(Math.max(0, Math.ceil((cooldownUntilMs - now) / 1000)));
+    };
+    syncTimers();
+    const timer = setInterval(syncTimers, 1000);
+    document.addEventListener('visibilitychange', syncTimers);
+    window.addEventListener('focus', syncTimers);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', syncTimers);
+      window.removeEventListener('focus', syncTimers);
+    };
+  }, [otpStep, expiresAtMs, cooldownUntilMs]);
 
   const fmtMMSS = (sec) => {
     const m = String(Math.floor(sec / 60)).padStart(2, '0');
@@ -614,6 +625,9 @@ export function RegisterPage({ navigate, onAuthenticated }) {
     try {
       const res = await api.register(form);
       if (res.verification_required) {
+        const now = Date.now();
+        const ttl = res.expires_in_seconds || 180;
+        const cool = res.cooldown_seconds || 30;
         setOtpStep({
           email: res.email,
           requestsRemaining: res.requests_remaining ?? 2,
@@ -621,10 +635,11 @@ export function RegisterPage({ navigate, onAuthenticated }) {
           delivery: res.delivery || 'smtp'
         });
         setCode('');
-        setSecondsLeft(res.expires_in_seconds || 180);
-        setCooldownLeft(res.cooldown_seconds || 30);
-      } else if (res.token) {
-        setStoredToken(res.token);
+        setExpiresAtMs(now + ttl * 1000);
+        setCooldownUntilMs(now + cool * 1000);
+        setSecondsLeft(ttl);
+        setCooldownLeft(cool);
+      } else if (res.user) {
         await onAuthenticated(res.user);
         navigate('/app');
       }
@@ -647,7 +662,6 @@ export function RegisterPage({ navigate, onAuthenticated }) {
     setBusy(true);
     try {
       const res = await api.verifySignup({ email: otpStep.email, code });
-      setStoredToken(res.token);
       await onAuthenticated(res.user);
       navigate('/app');
     } catch (err) {
@@ -664,6 +678,9 @@ export function RegisterPage({ navigate, onAuthenticated }) {
     setResending(true);
     try {
       const res = await api.resendSignupCode({ email: otpStep.email });
+      const now = Date.now();
+      const ttl = res.expires_in_seconds || 180;
+      const cool = res.cooldown_seconds || 30;
       setOtpStep({
         email: res.email,
         requestsRemaining: res.requests_remaining ?? 0,
@@ -671,8 +688,10 @@ export function RegisterPage({ navigate, onAuthenticated }) {
         delivery: res.delivery || otpStep.delivery
       });
       setCode('');
-      setSecondsLeft(res.expires_in_seconds || 180);
-      setCooldownLeft(res.cooldown_seconds || 30);
+      setExpiresAtMs(now + ttl * 1000);
+      setCooldownUntilMs(now + cool * 1000);
+      setSecondsLeft(ttl);
+      setCooldownLeft(cool);
       setInfo('A new 6-digit code was sent. Valid for 3 minutes.');
     } catch (err) {
       setError(err.message);
@@ -911,23 +930,214 @@ export function RegisterPage({ navigate, onAuthenticated }) {
 }
 
 export function ForgotPasswordPage({ navigate }) {
+  const [email, setEmail] = useState('');
+  const [step, setStep] = useState('request'); // 'request' | 'confirm' | 'done'
+  const [code, setCode] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [expiresAtMs, setExpiresAtMs] = useState(0);
+  const [cooldownUntilMs, setCooldownUntilMs] = useState(0);
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  const [cooldownLeft, setCooldownLeft] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [info, setInfo] = useState('');
+
+  useEffect(() => {
+    if (step !== 'confirm') return undefined;
+    const syncTimers = () => {
+      const now = Date.now();
+      setSecondsLeft(Math.max(0, Math.ceil((expiresAtMs - now) / 1000)));
+      setCooldownLeft(Math.max(0, Math.ceil((cooldownUntilMs - now) / 1000)));
+    };
+    syncTimers();
+    const timer = setInterval(syncTimers, 1000);
+    document.addEventListener('visibilitychange', syncTimers);
+    window.addEventListener('focus', syncTimers);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', syncTimers);
+      window.removeEventListener('focus', syncTimers);
+    };
+  }, [step, expiresAtMs, cooldownUntilMs]);
+
+  const fmtMMSS = (sec) => {
+    const m = String(Math.floor(sec / 60)).padStart(2, '0');
+    const s = String(sec % 60).padStart(2, '0');
+    return `${m}:${s}`;
+  };
+
+  async function sendCode(e) {
+    if (e) e.preventDefault();
+    if (busy) return;
+    setError('');
+    setInfo('');
+    setBusy(true);
+    try {
+      const res = await api.requestPasswordReset({ email });
+      const now = Date.now();
+      const ttl = res.expires_in_seconds || 180;
+      const cool = res.cooldown_seconds || 30;
+      setExpiresAtMs(now + ttl * 1000);
+      setCooldownUntilMs(now + cool * 1000);
+      setSecondsLeft(ttl);
+      setCooldownLeft(cool);
+      setStep('confirm');
+      setCode('');
+      setInfo('If an account exists for that email, a 6-digit reset code was sent (valid 3 minutes).');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmReset(e) {
+    e.preventDefault();
+    if (busy) return;
+    if (code.length !== 6) {
+      setError('Enter the 6-digit reset code');
+      return;
+    }
+    setError('');
+    setInfo('');
+    setBusy(true);
+    try {
+      await api.confirmPasswordReset({ email, code, new_password: newPassword });
+      setStep('done');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <main className="auth-wrap">
       <div className="auth-sheet">
-        <h1 style={{ fontSize: 21, margin: '0 0 8px' }}>Password recovery</h1>
-        <p style={{ color: 'var(--ink-2)', fontSize: 13.5, marginTop: 0 }}>
-          In self-hosted mode, outbound email is disabled by default so MIC runs with zero third-party dependencies.
-        </p>
-        <p style={{ color: 'var(--ink-2)', fontSize: 13.5 }}>
-          If signed in, open <strong>Settings</strong> to update your password. If locked out locally, inspect accounts via Docker Compose:
-        </p>
-        <pre className="code-block">
-{`docker compose exec postgres psql -U mic -d mic \\
-  -c "SELECT id, email FROM users;"`}
-        </pre>
-        <button type="button" className="btn btn-outline" style={{ width: '100%', marginTop: 12 }} onClick={() => navigate('/login')}>
-          Back to Log In
-        </button>
+        {step === 'done' ? (
+          <>
+            <h1 style={{ fontSize: 21, margin: '0 0 8px' }}>Password updated</h1>
+            <div className="banner-ok" role="status">
+              Your password has been reset and all previous sessions were signed out.
+            </div>
+            <button type="button" className="btn" style={{ width: '100%' }} onClick={() => navigate('/login')}>
+              Log In with New Password
+            </button>
+          </>
+        ) : step === 'confirm' ? (
+          <>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+              <h1 style={{ fontSize: 21, margin: 0 }}>Reset your password</h1>
+              <span className={`tag mono ${secondsLeft === 0 ? 'tag-err' : secondsLeft <= 30 ? 'tag-warn' : 'tag-ok'}`}>
+                {secondsLeft > 0 ? `Expires ${fmtMMSS(secondsLeft)}` : 'Code expired'}
+              </span>
+            </div>
+            <p className="field-hint" style={{ margin: '0 0 16px' }}>
+              Enter the 6-digit code sent to <strong style={{ color: 'var(--ink)' }}>{email}</strong> and choose a new password.
+            </p>
+            {error && <div className="banner-err" role="alert">{error}</div>}
+            {info && <div className="banner-ok" role="status">{info}</div>}
+
+            <form onSubmit={confirmReset}>
+              <div className="field">
+                <label htmlFor="reset-code">6-digit reset code</label>
+                <div className="input-tick-wrap">
+                  <input
+                    id="reset-code"
+                    className="input mono"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    required
+                    placeholder="000000"
+                    style={{ fontSize: 18, letterSpacing: '0.24em', fontWeight: 600 }}
+                    value={code}
+                    onChange={(e) => {
+                      setError('');
+                      setCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                    }}
+                  />
+                  <ValidTick show={code.length === 6 && secondsLeft > 0} />
+                </div>
+              </div>
+
+              <div className="field">
+                <label htmlFor="reset-new-pw">New password (min 8 characters)</label>
+                <PasswordInput
+                  id="reset-new-pw"
+                  autoComplete="new-password"
+                  placeholder="Minimum 8 characters"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="btn"
+                disabled={busy || code.length !== 6 || secondsLeft === 0}
+                style={{ width: '100%', marginTop: 4 }}
+              >
+                {busy ? 'Resetting...' : 'Reset Password'}
+              </button>
+            </form>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--line)', fontSize: 13 }}>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                disabled={busy || cooldownLeft > 0}
+                onClick={() => sendCode(null)}
+              >
+                {cooldownLeft > 0 ? `Resend in ${cooldownLeft}s` : 'Resend Code'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStep('request');
+                  setError('');
+                  setInfo('');
+                }}
+                style={{ background: 'none', border: 'none', padding: 0, color: 'var(--ink-2)', textDecoration: 'underline', cursor: 'pointer', fontSize: 13 }}
+              >
+                Change email
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <h1 style={{ fontSize: 21, margin: '0 0 8px' }}>Password recovery</h1>
+            <p className="field-hint" style={{ margin: '0 0 18px' }}>
+              Enter your account email and we&apos;ll send a 6-digit recovery code valid for 3 minutes.
+            </p>
+            {error && <div className="banner-err" role="alert">{error}</div>}
+            <form onSubmit={sendCode}>
+              <div className="field">
+                <label htmlFor="forgot-email">Account email</label>
+                <div className="input-tick-wrap">
+                  <input
+                    id="forgot-email"
+                    className="input"
+                    type="email"
+                    autoComplete="email"
+                    required
+                    placeholder="you@domain.com"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                  />
+                  <ValidTick show={isEmailSyntaxValid(email)} />
+                </div>
+              </div>
+              <button type="submit" className="btn" disabled={busy} style={{ width: '100%', marginTop: 4 }}>
+                {busy ? 'Sending code...' : 'Send Reset Code'}
+              </button>
+            </form>
+            <button type="button" className="btn btn-outline" style={{ width: '100%', marginTop: 10 }} onClick={() => navigate('/login')}>
+              Back to Log In
+            </button>
+          </>
+        )}
       </div>
     </main>
   );

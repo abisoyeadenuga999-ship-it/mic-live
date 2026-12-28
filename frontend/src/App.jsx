@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { api, getStoredToken, setStoredToken } from './api/client';
+import { api, clearLegacyStoredToken } from './api/client';
 import {
   BrandLogo,
   ForgotPasswordPage,
@@ -87,8 +87,18 @@ export default function App() {
         setAcctMenuOpen(false);
       }
     }
+    function onKeyDown(e) {
+      if (e.key === 'Escape') {
+        setMobileNavOpen(false);
+        setAcctMenuOpen(false);
+      }
+    }
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   useEffect(() => {
@@ -126,10 +136,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!getStoredToken()) {
-      setBooting(false);
-      return;
-    }
+    // SEC-6: Purge any legacy localStorage token and validate session strictly via HttpOnly cookie.
+    clearLegacyStoredToken();
     api
       .me()
       .then(async (u) => {
@@ -137,11 +145,24 @@ export default function App() {
         await refreshWorkspace();
       })
       .catch(() => {
-        setStoredToken('');
         setUser(null);
       })
       .finally(() => setBooting(false));
   }, [refreshWorkspace]);
+
+  useEffect(() => {
+    // UI-5: Redirect cleanly to login whenever an active session expires or is revoked elsewhere.
+    function onUnauthorized() {
+      clearLegacyStoredToken();
+      setUser(null);
+      setCosts(null);
+      setMobileNavOpen(false);
+      setAcctMenuOpen(false);
+      navigate('/login');
+    }
+    window.addEventListener('mic:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('mic:unauthorized', onUnauthorized);
+  }, [navigate]);
 
   async function handleAuthenticated(u) {
     setUser(u);
@@ -152,17 +173,27 @@ export default function App() {
     setAcctMenuOpen(false);
     setMobileNavOpen(false);
     await api.logout().catch(() => {});
-    setStoredToken('');
+    clearLegacyStoredToken();
     setUser(null);
     setCosts(null);
     navigate('/');
   }
 
-  async function handleQuickSync(integrationId) {
+  async function handleQuickSync(integrationIds) {
+    const ids = Array.isArray(integrationIds) ? integrationIds : [integrationIds];
+    if (ids.length === 0) return;
     setQuickSyncing(true);
     try {
-      await api.syncIntegration(integrationId);
+      let firstErr = null;
+      for (const id of ids) {
+        try {
+          await api.syncIntegration(id);
+        } catch (err) {
+          if (!firstErr) firstErr = err;
+        }
+      }
       await refreshWorkspace();
+      if (firstErr) throw firstErr;
     } finally {
       setQuickSyncing(false);
     }
@@ -252,37 +283,44 @@ export default function App() {
         </div>
 
         {mobileNavOpen && (
-          <div className="mobile-ws-drawer">
-            <div style={{ display: 'grid', gap: 2 }}>
-              {navItems.map((item) => (
-                <button
-                  key={item.to}
-                  type="button"
-                  className={`nav-item ${path === item.to ? 'active' : ''}`}
-                  onClick={() => navigate(item.to)}
-                >
-                  <span>{item.label}</span>
-                  {typeof item.count === 'number' && (
-                    <span className={`tag ${item.alert ? 'tag-err' : ''}`}>{item.count}</span>
-                  )}
-                </button>
-              ))}
-            </div>
-            <div className="dd-divider" style={{ margin: '10px 0' }} />
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-              <span className="mono" style={{ fontSize: 12, color: 'var(--ink-3)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                {user.email}
-              </span>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/')}>
-                  Home
-                </button>
-                <button type="button" className="btn btn-outline btn-sm" onClick={handleLogout}>
-                  Log Out
-                </button>
+          <>
+            <div
+              className="mobile-ws-backdrop"
+              aria-hidden="true"
+              onClick={() => setMobileNavOpen(false)}
+            />
+            <div className="mobile-ws-drawer" role="dialog" aria-label="Workspace navigation">
+              <div style={{ display: 'grid', gap: 2 }}>
+                {navItems.map((item) => (
+                  <button
+                    key={item.to}
+                    type="button"
+                    className={`nav-item ${path === item.to ? 'active' : ''}`}
+                    onClick={() => navigate(item.to)}
+                  >
+                    <span>{item.label}</span>
+                    {typeof item.count === 'number' && (
+                      <span className={`tag ${item.alert ? 'tag-err' : ''}`}>{item.count}</span>
+                    )}
+                  </button>
+                ))}
+              </div>
+              <div className="dd-divider" style={{ margin: '10px 0' }} />
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                <span className="mono" style={{ fontSize: 12, color: 'var(--ink-3)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {user.email}
+                </span>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/')}>
+                    Home
+                  </button>
+                  <button type="button" className="btn btn-outline btn-sm" onClick={handleLogout}>
+                    Log Out
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
+          </>
         )}
 
         {/* Desktop Left Sidebar with Clean Vercel Account Dropdown */}
@@ -391,7 +429,7 @@ export default function App() {
               integrations={integrations}
               onUserUpdated={setUser}
               onAccountDeleted={() => {
-                setStoredToken('');
+                clearLegacyStoredToken();
                 setUser(null);
                 setCosts(null);
                 navigate('/');

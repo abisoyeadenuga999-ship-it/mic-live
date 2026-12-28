@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bisoye/mic/backend/internal/billing"
 	"github.com/bisoye/mic/backend/internal/metering"
 )
 
@@ -59,6 +58,10 @@ func (s *Server) handleGetCrossCheck(w http.ResponseWriter, r *http.Request) {
 
 	siteFilter := strings.TrimSpace(r.URL.Query().Get("site_id"))
 	if siteFilter != "" {
+		if !isValidUUID(siteFilter) {
+			writeError(w, http.StatusBadRequest, "Invalid site_id")
+			return
+		}
 		var owned bool
 		_ = s.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM sites WHERE id = $1 AND user_id = $2)`, siteFilter, userID).Scan(&owned)
 		if !owned {
@@ -67,9 +70,8 @@ func (s *Server) handleGetCrossCheck(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Ensure latest unrolled events and open period totals are folded before auditing
-	_, _ = metering.RunRollup(r.Context(), s.db)
-	_, _ = billing.RecomputeOpenTotals(r.Context(), s.db, userID)
+	// BUG-2: Keep GET /api/crosscheck strictly read-only (no global write locks on dashboard page load).
+	// Users can run explicit rollups via POST /api/usage/rollup or POST /api/costs/recompute.
 
 	// 1. Set-based Site-Level Provider vs. Metered Reconciliation
 	siteRows, err := s.db.QueryContext(r.Context(), `
@@ -274,7 +276,7 @@ func (s *Server) handleGetCrossCheck(w http.ResponseWriter, r *http.Request) {
 				WHERE c.site_id = rt.site_id
 				  AND c.usage_start >= $2 AND c.usage_start < $3
 				  AND (rt.provider = '*' OR c.provider = rt.provider)
-				  AND (rt.service_filter = '*' OR c.service ILIKE '%' || rt.service_filter || '%')
+				  AND (rt.service_filter = '*' OR c.service ILIKE '%' || replace(replace(replace(rt.service_filter, '\', '\\'), '%', '\%'), '_', '\_') || '%' ESCAPE '\')
 			) cc ON true
 			LEFT JOIN LATERAL (
 				SELECT COALESCE(SUM(u.amount), 0)::numeric(20,8) AS metered_qty,
@@ -505,6 +507,10 @@ func (s *Server) handleCreateCrossCheckRule(w http.ResponseWriter, r *http.Reque
 
 	var siteID sql.NullString
 	if sid := strings.TrimSpace(req.SiteID); sid != "" {
+		if !isValidUUID(sid) {
+			writeError(w, http.StatusBadRequest, "Invalid site_id")
+			return
+		}
 		var owned bool
 		_ = s.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM sites WHERE id = $1 AND user_id = $2)`, sid, userID).Scan(&owned)
 		if !owned {
@@ -550,6 +556,10 @@ func (s *Server) handleCreateCrossCheckRule(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleDeleteCrossCheckRule(w http.ResponseWriter, r *http.Request) {
 	userID := currentUserID(r)
 	ruleID := strings.TrimSpace(r.PathValue("id"))
+	if !isValidUUID(ruleID) {
+		writeError(w, http.StatusBadRequest, "Invalid cross-check rule ID")
+		return
+	}
 	res, err := s.db.ExecContext(r.Context(), `DELETE FROM crosscheck_rules WHERE id = $1 AND user_id = $2`, ruleID, userID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to delete cross-check rule")

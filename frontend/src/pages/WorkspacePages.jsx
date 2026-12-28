@@ -32,7 +32,8 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
   const allocated = Number(costs?.allocated_cloud_cost || 0);
   const allocPct = total > 0 ? Math.min(100, Math.round((allocated / total) * 100)) : 0;
 
-  const activeCloud = integrations.find((i) => i.status === 'active') || integrations[0];
+  const activeClouds = integrations.filter((i) => i.status === 'active');
+  const syncTargets = activeClouds.length > 0 ? activeClouds : integrations.slice(0, 1);
   const recentDays = (daily?.days || []).slice(0, 6);
   const [syncErr, setSyncErr] = useState('');
 
@@ -52,7 +53,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          {activeCloud ? (
+          {syncTargets.length > 0 ? (
             <button
               type="button"
               className={`btn ${sentKey === 'sync' ? 'btn-sent' : ''}`}
@@ -60,14 +61,20 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
               onClick={async () => {
                 setSyncErr('');
                 try {
-                  await onQuickSync(activeCloud.id);
+                  await onQuickSync(syncTargets.map((t) => t.id));
                   markSent('sync');
                 } catch (err) {
                   setSyncErr(err.message);
                 }
               }}
             >
-              {syncing ? 'Syncing Cloud...' : sentKey === 'sync' ? '✓ Synced' : `Sync ${activeCloud.provider.toUpperCase()} Now`}
+              {syncing
+                ? 'Syncing Cloud...'
+                : sentKey === 'sync'
+                ? '✓ Synced'
+                : syncTargets.length > 1
+                ? `Sync All (${syncTargets.length})`
+                : `Sync ${syncTargets[0].provider.toUpperCase()} Now`}
             </button>
           ) : (
             <button type="button" className="btn" onClick={() => navigate('/app/integrations')}>
@@ -84,7 +91,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
 
       <section className="summary-strip" aria-label="Reconciliation Totals">
         <div className="summary-cell">
-          <div className="cell-label">Total AWS Month-to-Date</div>
+          <div className="cell-label">Total Cloud Month-to-Date</div>
           <div className="cell-figure">
             <CountUp value={costs?.total_cloud_cost || 0} decimals={2} prefix="$" />
           </div>
@@ -142,7 +149,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
           <div>
             <h2 className="sheet-title">Per-Site & Unallocated Attribution</h2>
             <div className="field-hint">
-              Click any row to inspect the underlying AWS services. Allocated + Unallocated matches your AWS Billing grand total.
+              Click any row to inspect the underlying cloud services. Allocated + Unallocated matches your provider billing grand total.
             </div>
           </div>
           <span className="tag">Last sync: {fmtTimestamp(costs?.last_synced_at)}</span>
@@ -173,7 +180,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
                     <td>
                       <strong>{site.name}</strong>
                       <div className="field-hint">
-                        {site.services?.length || 0} AWS service(s) {isOpen ? '▾' : '▸'}
+                        {site.services?.length || 0} cloud service(s) {isOpen ? '▾' : '▸'}
                       </div>
                     </td>
                     <td>
@@ -210,7 +217,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
               <td>
                 <strong style={{ color: 'var(--warn)' }}>Unallocated</strong>
                 <div className="field-hint">
-                  {costs?.unallocated?.services?.length || 0} untagged AWS service(s) {expanded.unallocated ? '▾' : '▸'}
+                  {costs?.unallocated?.services?.length || 0} untagged cloud service(s) {expanded.unallocated ? '▾' : '▸'}
                 </div>
               </td>
               <td>
@@ -245,7 +252,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
         <div className="sheet-head">
           <div>
             <h2 className="sheet-title">Recent Daily Spend (UTC)</h2>
-            <div className="field-hint">Latest 6 billing days imported from AWS Cost Explorer</div>
+            <div className="field-hint">Latest 6 billing days imported from connected providers</div>
           </div>
           <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/app/ledger')}>
             Open Full Daily Ledger &rarr;
@@ -253,7 +260,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
         </div>
         {recentDays.length === 0 ? (
           <div className="sheet-body" style={{ color: 'var(--ink-3)' }}>
-            No daily billing rows imported yet. Connect your read-only AWS role and run a sync.
+            No daily billing rows imported yet. Connect a read-only cloud or hosting provider and run a sync.
           </div>
         ) : (
           <div className="table-scroll">
@@ -314,7 +321,7 @@ export function DailyLedgerScreen({ sites }) {
         <div>
           <h1 className="page-title">Daily Cost Ledger</h1>
           <div className="page-sub">
-            Day-by-day AWS Cost Explorer breakdown for the current UTC month ({ledger.period_start || 'MTD'})
+            Day-by-day cloud provider breakdown for the current UTC month ({ledger.period_start || 'MTD'})
           </div>
         </div>
         <div style={{ minWidth: 220 }}>
@@ -859,7 +866,7 @@ export function IntegrationsScreen({ integrations, onRefresh }) {
           onChange={handleProviderSwitch}
           options={[
             { value: 'aws', label: 'AWS' },
-            { value: 'cpanel', label: 'cPanel Space' },
+            { value: 'cpanel', label: 'cPanel' },
             { value: 'vercel', label: 'Vercel' },
             { value: 'cloudflare', label: 'Cloudflare' },
             { value: 'gcp', label: 'GCP' },
@@ -882,8 +889,8 @@ export function IntegrationsScreen({ integrations, onRefresh }) {
               ))}
             </ol>
             {meta.envExample && (
-              <pre className="code-block" style={{ marginBottom: provider === 'aws' ? 10 : 0 }}>
-                {`# In MIC .env (gitignored — never stored in PostgreSQL):\n${meta.envExample}`}
+              <pre className="code-block code-block-env" style={{ marginBottom: provider === 'aws' ? 10 : 0 }}>
+                {`# MIC .env (never stored in DB):\n${meta.envExample}`}
               </pre>
             )}
             {provider === 'aws' && (

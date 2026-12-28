@@ -86,6 +86,12 @@ func SyncIntegration(ctx context.Context, db *sql.DB, integrationID, userID stri
 
 	nowUTC := time.Now().UTC()
 	monthStart := time.Date(nowUTC.Year(), nowUTC.Month(), 1, 0, 0, 0, 0, time.UTC)
+	// TB-3: During the first 4 days of a new UTC month, also re-sync the previous UTC month
+	// so lagging 12-48h AWS Cost Explorer charges from the final 1-2 days of last month are never lost.
+	syncStart := monthStart
+	if nowUTC.Day() <= 4 {
+		syncStart = monthStart.AddDate(0, -1, 0)
+	}
 	// AWS Cost Explorer End date is exclusive; tomorrow UTC includes all of today's MTD charges.
 	endExclusive := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
 
@@ -98,7 +104,7 @@ func SyncIntegration(ctx context.Context, db *sql.DB, integrationID, userID stri
 	if demoMode {
 		lines, latestDataEnd = generateDemoLines(monthStart, nowUTC, tagKey, sites)
 	} else {
-		lines, latestDataEnd, err = fetchAWSCostExplorer(ctx, cfg, tagKey, monthStart, endExclusive)
+		lines, latestDataEnd, err = fetchAWSCostExplorer(ctx, cfg, tagKey, syncStart, endExclusive)
 		if err != nil {
 			_ = recordSyncFailure(ctx, db, integrationID, err)
 			return nil, err
@@ -109,10 +115,10 @@ func SyncIntegration(ctx context.Context, db *sql.DB, integrationID, userID stri
 		latestDataEnd = nowUTC
 	}
 
-	// Build exact tag lookup: "key=value" -> site_id
+	// BUG-6: Case-insensitive tag lookup matching GCP/Azure/Vercel/cPanel behavior
 	siteByTag := make(map[string]string, len(sites))
 	for _, s := range sites {
-		siteByTag[s.TagKey+"="+s.TagValue] = s.ID
+		siteByTag[strings.ToLower(s.TagKey)+"="+strings.ToLower(s.TagValue)] = s.ID
 	}
 
 	fxRateDefault := strings.TrimSpace(cfg.FXRateUSD)
@@ -126,22 +132,51 @@ func SyncIntegration(ctx context.Context, db *sql.DB, integrationID, userID stri
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Clean current-month rows for this integration before upserting the fresh Cost Explorer snapshot
-	// so tag re-classifications or revised daily AWS estimates never leave stale lines behind.
+	// Clean non-finalized rows for this sync slice before upserting fresh Cost Explorer lines (Rule 10 safe).
 	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM cloud_costs
-		WHERE integration_id = $1 AND usage_start >= $2 AND usage_start < $3
-	`, integrationID, monthStart, endExclusive); err != nil {
+		DELETE FROM cloud_costs c
+		WHERE c.integration_id = $1
+		  AND c.usage_start >= $2
+		  AND c.usage_start < $3
+		  AND NOT EXISTS (
+		      SELECT 1 FROM billing_totals f
+		      WHERE f.site_id = c.site_id
+		        AND f.status = 'final'
+		        AND f.period_start <= c.usage_start
+		        AND f.period_end > c.usage_start
+		  )
+	`, integrationID, syncStart, endExclusive); err != nil {
 		return nil, fmt.Errorf("refresh period slice: %w", err)
+	}
+
+	// Load finalized (site_id, YYYY-MM) pairs in this window so finalized periods are never altered (Rule 10).
+	finalized := map[string]bool{}
+	fRows, fErr := tx.QueryContext(ctx, `
+		SELECT bt.site_id, to_char(bt.period_start AT TIME ZONE 'UTC', 'YYYY-MM')
+		FROM billing_totals bt
+		JOIN sites s ON s.id = bt.site_id
+		WHERE s.user_id = $1 AND bt.status = 'final' AND bt.period_start >= $2 AND bt.period_start < $3
+	`, userID, syncStart, endExclusive)
+	if fErr == nil {
+		for fRows.Next() {
+			var sid, ym string
+			if fRows.Scan(&sid, &ym) == nil {
+				finalized[sid+"|"+ym] = true
+			}
+		}
+		fRows.Close()
 	}
 
 	upserted := 0
 	for _, ln := range lines {
 		var siteID sql.NullString
 		if ln.TagKey != "" && ln.TagValue != "" {
-			if matchedID, ok := siteByTag[ln.TagKey+"="+ln.TagValue]; ok {
+			if matchedID, ok := siteByTag[strings.ToLower(ln.TagKey)+"="+strings.ToLower(ln.TagValue)]; ok {
 				siteID = sql.NullString{String: matchedID, Valid: true}
 			}
+		}
+		if siteID.Valid && finalized[siteID.String+"|"+ln.UsageStart.UTC().Format("2006-01")] {
+			continue
 		}
 
 		tagsMap := map[string]string{}
@@ -204,7 +239,7 @@ func SyncIntegration(ctx context.Context, db *sql.DB, integrationID, userID stri
 	return &SyncResult{
 		IntegrationID: integrationID,
 		LinesUpserted: upserted,
-		PeriodStart:   monthStart.Format("2006-01-02"),
+		PeriodStart:   syncStart.Format("2006-01-02"),
 		PeriodEnd:     endExclusive.Format("2006-01-02"),
 		CostAsOf:      latestDataEnd,
 		SyncedAt:      syncedAt,

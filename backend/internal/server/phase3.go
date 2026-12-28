@@ -100,6 +100,10 @@ func (s *Server) handleCreateRate(w http.ResponseWriter, r *http.Request) {
 
 	var siteID sql.NullString
 	if sid := strings.TrimSpace(req.SiteID); sid != "" {
+		if !isValidUUID(sid) {
+			writeError(w, http.StatusBadRequest, "Invalid site_id")
+			return
+		}
 		var owned bool
 		_ = s.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM sites WHERE id = $1 AND user_id = $2)`, sid, userID).Scan(&owned)
 		if !owned {
@@ -209,6 +213,10 @@ func (s *Server) handleCreateCustomer(w http.ResponseWriter, r *http.Request) {
 
 	var siteID sql.NullString
 	if sid := strings.TrimSpace(req.SiteID); sid != "" {
+		if !isValidUUID(sid) {
+			writeError(w, http.StatusBadRequest, "Invalid site_id")
+			return
+		}
 		var owned bool
 		_ = s.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM sites WHERE id = $1 AND user_id = $2)`, sid, userID).Scan(&owned)
 		if !owned {
@@ -245,6 +253,10 @@ func (s *Server) handleCreateCustomer(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteCustomer(w http.ResponseWriter, r *http.Request) {
 	userID := currentUserID(r)
 	custID := strings.TrimSpace(r.PathValue("id"))
+	if !isValidUUID(custID) {
+		writeError(w, http.StatusBadRequest, "Invalid customer ID")
+		return
+	}
 	res, err := s.db.ExecContext(r.Context(), `DELETE FROM customers WHERE id = $1 AND user_id = $2`, custID, userID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to delete customer")
@@ -266,6 +278,10 @@ func (s *Server) handleCostHistory(w http.ResponseWriter, r *http.Request) {
 	siteFilter := strings.TrimSpace(r.URL.Query().Get("site_id"))
 
 	if siteFilter != "" {
+		if !isValidUUID(siteFilter) {
+			writeError(w, http.StatusBadRequest, "Invalid site_id")
+			return
+		}
 		var owned bool
 		_ = s.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM sites WHERE id = $1 AND user_id = $2)`, siteFilter, userID).Scan(&owned)
 		if !owned {
@@ -359,7 +375,7 @@ func (s *Server) handleCostHistory(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRecomputeTotals(w http.ResponseWriter, r *http.Request) {
 	userID := currentUserID(r)
-	rollRes, err := metering.RunRollup(r.Context(), s.db)
+	rollRes, err := metering.RunRollupForUser(r.Context(), s.db, userID)
 	if err != nil {
 		log.Printf("recompute rollup step failed: %v", err)
 		writeError(w, http.StatusInternalServerError, "Unable to recompute totals right now. Please try again.")
@@ -393,6 +409,10 @@ func (s *Server) handleFinalizePeriod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "site_id and period_start are required")
 		return
 	}
+	if !isValidUUID(sid) {
+		writeError(w, http.StatusBadRequest, "Invalid site_id")
+		return
+	}
 	pStart, err := parseFlexibleTime(req.PeriodStart, time.Time{}, false)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "period_start must be YYYY-MM-DD or RFC3339")
@@ -416,7 +436,8 @@ func (s *Server) handleFinalizePeriod(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRunRetention(w http.ResponseWriter, r *http.Request) {
-	deleted, err := billing.RunRetentionCleanup(r.Context(), s.db)
+	userID := currentUserID(r)
+	deleted, err := billing.RunRetentionCleanupForUser(r.Context(), s.db, userID)
 	if err != nil {
 		log.Printf("manual retention cleanup error: %v", err)
 		writeError(w, http.StatusInternalServerError, "Unable to run retention cleanup right now.")
