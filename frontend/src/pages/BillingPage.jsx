@@ -204,7 +204,11 @@ export function BillingScreen({ user, navigate }) {
                           )}
                           {!hasPaystack && !hasGlobal && (
                             <div className="field-hint" style={{ border: '1px dashed var(--line-strong)', borderRadius: 6, padding: '8px 10px' }}>
-                              Use the same email (<span className="mono">{user?.email}</span>) at checkout once payment links are configured, or contact the MIC owner to activate {tier.name} instantly.
+                              Use your account email (<span className="mono">{user?.email}</span>) at checkout, or email{' '}
+                              <a href="mailto:myincurredcost@gmail.com" className="mono" style={{ textDecoration: 'underline' }}>
+                                myincurredcost@gmail.com
+                              </a>{' '}
+                              to activate {tier.name} right away.
                             </div>
                           )}
                         </>

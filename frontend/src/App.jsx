@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { api, clearLegacyStoredToken } from './api/client';
 import {
   BrandLogo,
+  ContactPage,
   ForgotPasswordPage,
   HomePage,
   LoginPage,
@@ -38,6 +39,7 @@ const PAGE_TITLES = {
   '/login': 'Log in | MIC',
   '/register': 'Sign up | MIC',
   '/forgot-password': 'Password recovery | MIC',
+  '/contact': 'Contact & Support | MIC',
   '/privacy': 'Privacy Policy | MIC',
   '/terms': 'Terms of Service | MIC',
   '/app': 'Overview | MIC',
@@ -520,6 +522,8 @@ export default function App() {
         <RegisterPage navigate={navigate} onAuthenticated={handleAuthenticated} />
       ) : path === '/forgot-password' ? (
         <ForgotPasswordPage navigate={navigate} />
+      ) : path === '/contact' ? (
+        <ContactPage navigate={navigate} />
       ) : path === '/privacy' ? (
         <PrivacyPage />
       ) : path === '/terms' ? (

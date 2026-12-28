@@ -285,11 +285,24 @@ export function PublicFooter({ navigate }) {
   return (
     <footer className="pub-footer">
       <div className="pub-footer-inner">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <BrandLogo onClick={navigate} small />
           <span>&copy; 2026 My Incurred Cost</span>
+          <span aria-hidden="true">&middot;</span>
+          <a href="mailto:myincurredcost@gmail.com" className="mono" style={{ color: 'var(--ink-2)' }}>
+            myincurredcost@gmail.com
+          </a>
         </div>
-        <div style={{ display: 'flex', gap: 16 }}>
+        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+          <a
+            href="/contact"
+            onClick={(e) => {
+              e.preventDefault();
+              navigate('/contact');
+            }}
+          >
+            Contact
+          </a>
           <a
             href="/privacy"
             onClick={(e) => {
@@ -1143,6 +1156,51 @@ export function ForgotPasswordPage({ navigate }) {
   );
 }
 
+export function ContactPage({ navigate }) {
+  return (
+    <main className="pub-container">
+      <article className="prose-sheet">
+        <div className="hero-kicker">Contact &amp; Support</div>
+        <h1>Contact My Incurred Cost (MIC)</h1>
+        <p>
+          Need help connecting AWS, cPanel, Vercel, Cloudflare, GCP, or Azure, or have a question about Pro &amp; Agency subscriptions? Reach our support desk directly by email.
+        </p>
+
+        <h2>Support &amp; Billing Email</h2>
+        <p>
+          <a
+            href="mailto:myincurredcost@gmail.com"
+            className="mono"
+            style={{ fontWeight: 600, color: 'var(--ink)', textDecoration: 'underline', fontSize: 15 }}
+          >
+            myincurredcost@gmail.com
+          </a>
+        </p>
+        <p>Typical response time: within 24 hours (Monday &ndash; Saturday).</p>
+
+        <h2>What We Can Help With</h2>
+        <ul>
+          <li><strong>Account &amp; Subscriptions:</strong> Plan upgrades, invoices, cancellations, and refund requests (include your MIC account email).</li>
+          <li><strong>Cloud Integrations:</strong> Read-only IAM role setup, cPanel UAPI token questions, or tag attribution mapping.</li>
+          <li><strong>Security &amp; Privacy:</strong> Vulnerability disclosures, data export assistance, or account deletion confirmation.</li>
+        </ul>
+
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 22 }}>
+          <a href="mailto:myincurredcost@gmail.com" className="btn btn-sm">
+            Email Support
+          </a>
+          <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/terms')}>
+            Terms &amp; Refund Policy
+          </button>
+          <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/privacy')}>
+            Privacy Policy
+          </button>
+        </div>
+      </article>
+    </main>
+  );
+}
+
 export function PrivacyPage() {
   return (
     <main className="pub-container">
@@ -1153,17 +1211,26 @@ export function PrivacyPage() {
 
         <h2>Data Stored</h2>
         <p>
-          MIC stores only your account email, one-way bcrypt password hash, configured site tag mappings, non-secret cloud role ARNs, and imported cloud cost or metered usage records.
+          MIC stores only your account email, one-way bcrypt password hash, configured site tag mappings, non-secret cloud role ARNs, subscription plan status, and imported cloud cost or metered usage records.
         </p>
 
         <h2>Credential Isolation</h2>
         <p>
-          Raw cloud secret keys and access tokens are rejected from database storage. Cloud integrations connect strictly via read-only IAM roles (<span className="mono">AWSBillingReadOnlyAccess</span> + External ID).
+          Raw cloud secret keys and access tokens are rejected from database storage. Cloud integrations connect strictly via read-only IAM roles (<span className="mono">AWSBillingReadOnlyAccess</span> + External ID) or environment-referenced read-only tokens. Payment card details are never stored on MIC servers; billing checkouts are processed directly by PCI-DSS compliant payment providers.
         </p>
 
-        <h2>Cookies & Deletion</h2>
+        <h2>Cookies &amp; Deletion</h2>
         <p>
-          MIC uses a single essential authentication session token and loads zero advertising or analytics trackers. You can export your data as JSON or permanently delete your account at any time in <strong>Settings</strong>.
+          MIC uses a single essential <span className="mono">HttpOnly</span> authentication session cookie and loads zero advertising or third-party ad trackers. You can export your data as JSON or permanently delete your account at any time in <strong>Settings</strong>.
+        </p>
+
+        <h2>Contact &amp; Privacy Inquiries</h2>
+        <p>
+          For privacy questions or data removal requests, email{' '}
+          <a href="mailto:myincurredcost@gmail.com" className="mono" style={{ textDecoration: 'underline' }}>
+            myincurredcost@gmail.com
+          </a>
+          .
         </p>
       </article>
     </main>
@@ -1180,17 +1247,33 @@ export function TermsPage() {
 
         <h2>Service Scope</h2>
         <p>
-          MIC provides read-only cloud cost attribution and usage metering visibility. It does not process payments or modify cloud resources.
+          MIC (My Incurred Cost) is a read-only cloud cost attribution, waste detection, and live usage metering SaaS platform. MIC never modifies or deletes resources in your connected cloud or hosting accounts.
         </p>
+
+        <h2>Subscriptions, Cancellation &amp; Refunds</h2>
+        <ul>
+          <li><strong>Free &amp; Paid Plans:</strong> MIC Cloud offers a Free starter tier and optional paid monthly subscriptions (<strong>Pro</strong> at $9/mo or ₦15,000/mo and <strong>Agency</strong> at $29/mo or ₦45,000/mo). Self-hosted Docker deployments remain free to run on your own infrastructure.</li>
+          <li><strong>Billing &amp; Cancellation:</strong> Paid subscriptions renew monthly through our third-party payment partners (such as Paystack). You may cancel at any time before your next billing date; cancelled accounts revert cleanly to the Free tier without deleting your stored cost ledger.</li>
+          <li><strong>Refund Policy:</strong> If you were charged in error or are unsatisfied within <strong>7 days</strong> of a first-time subscription charge, email{' '}
+            <a href="mailto:myincurredcost@gmail.com" className="mono" style={{ textDecoration: 'underline' }}>
+              myincurredcost@gmail.com
+            </a>{' '}
+            with your account email and payment reference for a full review and refund.
+          </li>
+        </ul>
 
         <h2>Provider Sync Costs</h2>
         <p>
           External cloud APIs update on delayed schedules and may meter billing queries (such as AWS Cost Explorer&apos;s $0.01 per paginated request). Configure sync intervals accordingly.
         </p>
 
-        <h2>Account Ownership</h2>
+        <h2>Account Ownership &amp; Support</h2>
         <p>
-          You retain ownership of your usage and cost records and may disconnect integrations or delete your account at any time.
+          You retain full ownership of your usage and cost records and may disconnect integrations or delete your account at any time. Questions? Contact{' '}
+          <a href="mailto:myincurredcost@gmail.com" className="mono" style={{ textDecoration: 'underline' }}>
+            myincurredcost@gmail.com
+          </a>
+          .
         </p>
       </article>
     </main>
