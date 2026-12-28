@@ -385,11 +385,17 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/trends", s.requireUser(s.handleGetTrends))
 	s.mux.HandleFunc("POST /api/assistant/ask", s.requireUser(s.handleAssistantAsk))
 
-	// AI-7 & AI-9: Multi-Currency FX & Freemium Plan Engine + Signed Payment Webhooks
+	// AI-7, AI-8 & AI-9: Multi-Currency FX, Proactive Spike/Digest Alerts & Freemium Plan Engine + Signed Payment Webhooks
 	s.mux.HandleFunc("GET /api/currency/rates", s.handleCurrencyRates)
 	s.mux.HandleFunc("GET /api/billing/plan", s.requireUser(s.handleGetBillingPlan))
 	s.mux.HandleFunc("POST /api/webhooks/paystack", s.handlePaystackWebhook)
 	s.mux.HandleFunc("POST /api/webhooks/lemonsqueezy", s.handleLemonSqueezyWebhook)
+	s.mux.HandleFunc("GET /api/alerts/channels", s.requireUser(s.handleListAlertChannels))
+	s.mux.HandleFunc("POST /api/alerts/channels", s.requireUser(s.handleCreateAlertChannel))
+	s.mux.HandleFunc("PATCH /api/alerts/channels/{id}", s.requireUser(s.handleUpdateAlertChannel))
+	s.mux.HandleFunc("DELETE /api/alerts/channels/{id}", s.requireUser(s.handleDeleteAlertChannel))
+	s.mux.HandleFunc("POST /api/alerts/channels/{id}/test", s.requireUser(s.handleTestAlertChannel))
+	s.mux.HandleFunc("POST /api/alerts/channels/evaluate", s.requireUser(s.handleEvaluateAlertChannels))
 }
 
 func (s *Server) withBodyLimit(next http.Handler) http.Handler {

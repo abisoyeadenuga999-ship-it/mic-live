@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -213,6 +214,18 @@ func (s *Server) applyPlanChangeByEmail(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if externalRef != "" {
+		var dup bool
+		if err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM plan_events
+				WHERE provider = $1 AND event_type = $2 AND external_ref = $3
+			)
+		`, provider, eventType, externalRef).Scan(&dup); err == nil && dup {
+			return nil
+		}
+	}
+
 	var userID, prevPlan string
 	err = tx.QueryRowContext(ctx, `
 		SELECT id, COALESCE(plan, 'free')
@@ -257,42 +270,114 @@ func verifyPaystackHMAC512(body []byte, secret, sigHeader string) bool {
 	return hmac.Equal(mac.Sum(nil), provided)
 }
 
-func inferPlanFromPaymentMetadata(hint string, amountMinor int64, currency string) string {
-	h := strings.ToLower(strings.TrimSpace(hint))
-	if strings.Contains(h, "agency") {
-		return "agency"
+// verifyPaystackModernSignature verifies Paystack's modern `Paystack-Signature: t=<unix>,v1=<key_id>:<hex>`
+// header signed with HMAC-SHA512 over "<timestamp>.<raw_body>" using `whsec_...` with a 5-minute replay guard.
+func verifyPaystackModernSignature(body []byte, webhookSecret, sigHeader string, now time.Time) bool {
+	secret := strings.TrimSpace(webhookSecret)
+	hdr := strings.TrimSpace(sigHeader)
+	if secret == "" || hdr == "" {
+		return false
 	}
-	if strings.Contains(h, "pro") {
-		return "pro"
-	}
-	// Fallback by price threshold if plan name wasn't passed in metadata
-	curr := strings.ToUpper(strings.TrimSpace(currency))
-	if curr == "NGN" {
-		if amountMinor >= 3500000 { // >= ₦35,000 in kobo
-			return "agency"
-		}
-		if amountMinor >= 1000000 { // >= ₦10,000 in kobo
-			return "pro"
-		}
-	} else {
-		if amountMinor >= 2500 { // >= $25.00 in cents
-			return "agency"
-		}
-		if amountMinor >= 700 { // >= $7.00 in cents
-			return "pro"
+	var tsStr string
+	var sigCandidates []string
+	for _, part := range strings.Split(hdr, ",") {
+		p := strings.TrimSpace(part)
+		if strings.HasPrefix(p, "t=") {
+			tsStr = strings.TrimSpace(strings.TrimPrefix(p, "t="))
+		} else if strings.HasPrefix(p, "v1=") {
+			v := strings.TrimSpace(strings.TrimPrefix(p, "v1="))
+			if idx := strings.LastIndex(v, ":"); idx >= 0 {
+				v = strings.TrimSpace(v[idx+1:])
+			}
+			if v != "" {
+				sigCandidates = append(sigCandidates, v)
+			}
 		}
 	}
-	return "pro"
+	if tsStr == "" || len(sigCandidates) == 0 {
+		return false
+	}
+	tsUnix, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return false
+	}
+	drift := now.UTC().Unix() - tsUnix
+	if drift < -300 || drift > 300 {
+		return false
+	}
+
+	mac := hmac.New(sha512.New, []byte(secret))
+	mac.Write([]byte(tsStr))
+	mac.Write([]byte("."))
+	mac.Write(body)
+	expected := mac.Sum(nil)
+
+	for _, cand := range sigCandidates {
+		provided, decErr := hex.DecodeString(cand)
+		if decErr == nil && hmac.Equal(expected, provided) {
+			return true
+		}
+	}
+	return false
 }
 
-// POST /api/webhooks/paystack — Signed Paystack HMAC-SHA512 webhook for instant NGN/African upgrades (AI-9).
+func verifyPaystackWebhookRequest(body []byte, webhookSecret, legacySecret, modernHdr, legacyHdr string, now time.Time) bool {
+	if webhookSecret != "" && strings.TrimSpace(modernHdr) != "" {
+		if verifyPaystackModernSignature(body, webhookSecret, modernHdr, now) {
+			return true
+		}
+	}
+	if legacySecret != "" && strings.TrimSpace(legacyHdr) != "" {
+		if verifyPaystackHMAC512(body, legacySecret, legacyHdr) {
+			return true
+		}
+	}
+	// Some Paystack accounts send X-Paystack-Signature signed with the webhook secret during transition
+	if webhookSecret != "" && strings.TrimSpace(legacyHdr) != "" {
+		if verifyPaystackHMAC512(body, webhookSecret, legacyHdr) {
+			return true
+		}
+	}
+	return false
+}
+
+// inferPlanFromPaymentMetadata enforces strict minimum payment thresholds so underpaid/wrong amounts NEVER upgrade a plan.
+// Returns "agency", "pro", or "" (rejected/underpaid).
+func inferPlanFromPaymentMetadata(hint string, amountMinor int64, currency string) string {
+	curr := strings.ToUpper(strings.TrimSpace(currency))
+	h := strings.ToLower(strings.TrimSpace(hint))
+
+	var minPro, minAgency int64
+	if curr == "NGN" {
+		minPro = 1500000    // ₦15,000 in kobo
+		minAgency = 4500000 // ₦45,000 in kobo
+	} else {
+		minPro = 900     // $9.00 in cents
+		minAgency = 2900 // $29.00 in cents
+	}
+
+	if amountMinor >= minAgency {
+		if strings.Contains(h, "pro") && !strings.Contains(h, "agency") {
+			return "pro"
+		}
+		return "agency"
+	}
+	if amountMinor >= minPro {
+		return "pro"
+	}
+	return ""
+}
+
+// POST /api/webhooks/paystack — Signed Paystack webhook supporting both modern `whsec_...` (Paystack-Signature)
+// and legacy `sk_live_...` (X-Paystack-Signature), strict exact-amount guards, refund auto-downgrade & retry deduplication.
 func (s *Server) handlePaystackWebhook(w http.ResponseWriter, r *http.Request) {
 	if !s.checkRateLimit("whpaystack:"+s.clientIP(r), 60, 1*time.Minute) {
 		writeError(w, http.StatusTooManyRequests, "Rate limit exceeded")
 		return
 	}
-	secret := strings.TrimSpace(os.Getenv("PAYSTACK_SECRET_KEY"))
-	if secret == "" {
+	webhookSecret := strings.TrimSpace(os.Getenv("PAYSTACK_WEBHOOK_SECRET"))
+	legacySecret := strings.TrimSpace(os.Getenv("PAYSTACK_SECRET_KEY"))
+	if webhookSecret == "" && legacySecret == "" {
 		writeError(w, http.StatusServiceUnavailable, "Paystack webhook secret is not configured")
 		return
 	}
@@ -302,23 +387,34 @@ func (s *Server) handlePaystackWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Empty webhook payload")
 		return
 	}
-	if !verifyPaystackHMAC512(body, secret, r.Header.Get("X-Paystack-Signature")) {
-		writeError(w, http.StatusUnauthorized, "Invalid Paystack HMAC-SHA512 signature")
+	if !verifyPaystackWebhookRequest(
+		body,
+		webhookSecret,
+		legacySecret,
+		r.Header.Get("Paystack-Signature"),
+		r.Header.Get("X-Paystack-Signature"),
+		time.Now().UTC(),
+	) {
+		writeError(w, http.StatusUnauthorized, "Invalid Paystack webhook signature")
 		return
 	}
 
 	var payload struct {
 		Event string `json:"event"`
 		Data  struct {
-			Reference string `json:"reference"`
-			Amount    int64  `json:"amount"`
-			Currency  string `json:"currency"`
-			Customer  struct {
+			Status               string `json:"status"`
+			Reference            string `json:"reference"`
+			TransactionReference string `json:"transaction_reference"`
+			Amount               int64  `json:"amount"`
+			Currency             string `json:"currency"`
+			Customer             struct {
 				Email        string `json:"email"`
 				CustomerCode string `json:"customer_code"`
 			} `json:"customer"`
 			Plan struct {
-				Name string `json:"name"`
+				Name     string `json:"name"`
+				Amount   int64  `json:"amount"`
+				Currency string `json:"currency"`
 			} `json:"plan"`
 			Metadata map[string]any `json:"metadata"`
 		} `json:"data"`
@@ -342,19 +438,56 @@ func (s *Server) handlePaystackWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	paidAmount := payload.Data.Amount
+	if paidAmount <= 0 {
+		paidAmount = payload.Data.Plan.Amount
+	}
+	currency := strings.ToUpper(strings.TrimSpace(payload.Data.Currency))
+	if currency == "" {
+		currency = strings.ToUpper(strings.TrimSpace(payload.Data.Plan.Currency))
+	}
+	if currency == "" {
+		currency = "NGN"
+	}
+	ref := strings.TrimSpace(payload.Data.Reference)
+	if ref == "" {
+		ref = strings.TrimSpace(payload.Data.TransactionReference)
+	}
+
 	var targetPlan string
 	switch ev {
-	case "charge.success", "subscription.create":
-		targetPlan = inferPlanFromPaymentMetadata(hint, payload.Data.Amount, payload.Data.Currency)
-	case "subscription.disable", "subscription.not_renew":
+	case "charge.success":
+		st := strings.ToLower(strings.TrimSpace(payload.Data.Status))
+		if st != "" && st != "success" {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_non_success"})
+			return
+		}
+		targetPlan = inferPlanFromPaymentMetadata(hint, paidAmount, currency)
+		if targetPlan == "" {
+			log.Printf("paystack underpaid/unmatched charge ignored (%s): %s %d minor", email, currency, paidAmount)
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_underpaid"})
+			return
+		}
+	case "subscription.create":
+		targetPlan = inferPlanFromPaymentMetadata(hint, paidAmount, currency)
+		if targetPlan == "" {
+			log.Printf("paystack underpaid/unmatched subscription ignored (%s): %s %d minor", email, currency, paidAmount)
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_underpaid"})
+			return
+		}
+	case "subscription.disable", "subscription.not_renew", "refund.processed":
 		targetPlan = "free"
+	case "charge.failed", "invoice.payment_failed":
+		log.Printf("paystack payment failed event (%s) for %s ref=%s", ev, email, ref)
+		writeJSON(w, http.StatusOK, map[string]string{"status": "recorded_payment_failed"})
+		return
 	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_event"})
 		return
 	}
 
-	amtDisp := fmt.Sprintf("%s %.2f", strings.ToUpper(payload.Data.Currency), float64(payload.Data.Amount)/100.0)
-	if err := s.applyPlanChangeByEmail(r.Context(), email, targetPlan, "paystack", ev, amtDisp, payload.Data.Reference, payload.Data.Customer.CustomerCode); err != nil {
+	amtDisp := fmt.Sprintf("%s %.2f", currency, float64(paidAmount)/100.0)
+	if err := s.applyPlanChangeByEmail(r.Context(), email, targetPlan, "paystack", ev, amtDisp, ref, payload.Data.Customer.CustomerCode); err != nil {
 		log.Printf("paystack plan update skipped (%s): %v", email, err)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "user_not_found"})
 		return
@@ -429,10 +562,18 @@ func (s *Server) handleLemonSqueezyWebhook(w http.ResponseWriter, r *http.Reques
 	switch ev {
 	case "order_created", "subscription_created", "subscription_payment_success":
 		targetPlan = inferPlanFromPaymentMetadata(hint, payload.Data.Attributes.Total, payload.Data.Attributes.Currency)
+		if targetPlan == "" {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_underpaid"})
+			return
+		}
 	case "subscription_updated":
 		st := strings.ToLower(payload.Data.Attributes.Status)
 		if st == "active" || st == "on_trial" {
 			targetPlan = inferPlanFromPaymentMetadata(hint, payload.Data.Attributes.Total, payload.Data.Attributes.Currency)
+			if targetPlan == "" {
+				writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_underpaid"})
+				return
+			}
 		} else if st == "expired" || st == "cancelled" || st == "unpaid" {
 			targetPlan = "free"
 		} else {

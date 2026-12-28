@@ -4,11 +4,13 @@ import (
 	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/hex"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAdminEmailDefaultAndEnvOverride(t *testing.T) {
@@ -325,18 +327,86 @@ func TestFreemiumPlanLimitsAndSignedPaymentWebhooks(t *testing.T) {
 		t.Fatalf("expected invalid Paystack signature to fail")
 	}
 
-	// Payment plan inference (metadata + NGN kobo + USD cents thresholds)
-	if got := inferPlanFromPaymentMetadata("MIC Agency Monthly", 1000, "USD"); got != "agency" {
-		t.Fatalf("metadata agency hint got %q", got)
+	// Modern Paystack `whsec_...` Paystack-Signature with timestamp + 5m replay guard
+	now := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	whsec := "whsec_test_signing_secret_abc123"
+	ts := fmt.Sprintf("%d", now.Unix())
+	mac2 := hmac.New(sha512.New, []byte(whsec))
+	mac2.Write([]byte(ts + "."))
+	mac2.Write(body)
+	modernHdr := fmt.Sprintf("t=%s,v1=whk_live_01:%s", ts, hex.EncodeToString(mac2.Sum(nil)))
+	if !verifyPaystackWebhookRequest(body, whsec, "", modernHdr, "", now) {
+		t.Fatalf("expected valid modern Paystack-Signature (whsec_) to pass")
+	}
+	// Replay older than 5 minutes must fail
+	if verifyPaystackWebhookRequest(body, whsec, "", modernHdr, "", now.Add(6*time.Minute)) {
+		t.Fatalf("expected expired Paystack-Signature (>5m drift) to fail")
+	}
+
+	// Strict exact-amount guard: underpaid amounts MUST be rejected (""), and low payment cannot spoof Agency via metadata
+	if got := inferPlanFromPaymentMetadata("MIC Agency Monthly", 1000, "USD"); got != "pro" {
+		t.Fatalf("$10 with Agency hint must be capped to pro, got %q", got)
+	}
+	if got := inferPlanFromPaymentMetadata("MIC Pro", 50000, "NGN"); got != "" {
+		t.Fatalf("underpaid NGN 500 must be rejected, got %q", got)
 	}
 	if got := inferPlanFromPaymentMetadata("", 4500000, "NGN"); got != "agency" {
-		t.Fatalf("NGN 45,000 kobo fallback got %q, want agency", got)
+		t.Fatalf("NGN 45,000 kobo got %q, want agency", got)
 	}
 	if got := inferPlanFromPaymentMetadata("", 1500000, "NGN"); got != "pro" {
-		t.Fatalf("NGN 15,000 kobo fallback got %q, want pro", got)
+		t.Fatalf("NGN 15,000 kobo got %q, want pro", got)
 	}
 	if got := inferPlanFromPaymentMetadata("", 2900, "USD"); got != "agency" {
-		t.Fatalf("USD $29.00 cents fallback got %q, want agency", got)
+		t.Fatalf("USD $29.00 cents got %q, want agency", got)
+	}
+	if got := inferPlanFromPaymentMetadata("", 500, "USD"); got != "" {
+		t.Fatalf("underpaid USD $5.00 must be rejected, got %q", got)
+	}
+}
+
+func TestProactiveAlertValidationAndSpikeMath(t *testing.T) {
+	// SSRF & target validation
+	for _, bad := range []string{
+		"http://hooks.slack.com/services/a/b/c",
+		"https://127.0.0.1/hook",
+		"https://169.254.169.254/latest/meta-data",
+		"https://localhost/hook",
+		"https://10.0.0.5/hook",
+	} {
+		if _, err := validateAlertChannelTarget("webhook", bad); err == nil {
+			t.Fatalf("expected SSRF/insecure webhook %q to be rejected", bad)
+		}
+	}
+	if _, err := validateAlertChannelTarget("email", "temp@mailinator.com"); err == nil {
+		t.Fatalf("expected disposable alert email to be rejected")
+	}
+	if _, err := validateAlertChannelTarget("email", "ops@example.com"); err != nil {
+		t.Fatalf("expected valid alert email to pass: %v", err)
+	}
+	if _, err := validateAlertChannelTarget("slack", "https://hooks.slack.com/services/T00/B00/XXX"); err != nil {
+		t.Fatalf("expected valid Slack webhook to pass: %v", err)
+	}
+	if _, err := validateAlertChannelTarget("telegram", "-1001234567890"); err != nil {
+		t.Fatalf("expected valid Telegram chat_id to pass: %v", err)
+	}
+	if _, err := validateAlertChannelTarget("telegram", "12345:AAH_RAW_BOT_TOKEN"); err == nil {
+		t.Fatalf("expected raw bot token in telegram target to be rejected")
+	}
+
+	// Spike math: $0.50 today vs $0.10 avg is below $1.00 noise floor -> no false alarm
+	hitSmall, _ := evaluateSpendSpike(ratFromStr("0.50"), ratFromStr("0.10"), ratFromStr("5.00"), ratFromStr("2.00"), ratFromStr("25.00"))
+	if hitSmall {
+		t.Fatalf("expected sub-$1.00 noise floor not to trigger spike")
+	}
+	// $6.00 today vs $2.00 avg (3x >= 2x) -> triggers spike
+	hitSpike, reasons := evaluateSpendSpike(ratFromStr("6.00"), ratFromStr("2.00"), ratFromStr("18.00"), ratFromStr("2.00"), ratFromStr("25.00"))
+	if !hitSpike || len(reasons) != 1 {
+		t.Fatalf("expected 3x spend spike to trigger, got hit=%v reasons=%v", hitSpike, reasons)
+	}
+	// Monthly cap breach ($30 MTD >= $25 cap) -> triggers
+	hitCap, reasonsCap := evaluateSpendSpike(ratFromStr("1.00"), ratFromStr("1.00"), ratFromStr("30.00"), ratFromStr("2.00"), ratFromStr("25.00"))
+	if !hitCap || len(reasonsCap) != 1 {
+		t.Fatalf("expected monthly cap breach to trigger, got hit=%v reasons=%v", hitCap, reasonsCap)
 	}
 }
 

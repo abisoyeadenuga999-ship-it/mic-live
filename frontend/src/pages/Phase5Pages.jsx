@@ -31,6 +31,7 @@ export function RankingAndAlertsScreen({ sites, onRefreshWorkspace }) {
   const [ranking, setRanking] = useState(null);
   const [alertsData, setAlertsData] = useState({ unacknowledged_count: 0, alerts: [] });
   const [endpoints, setEndpoints] = useState([]);
+  const [proactive, setProactive] = useState({ effective_plan: 'free', radar: null, channels: [] });
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -39,6 +40,15 @@ export function RankingAndAlertsScreen({ sites, onRefreshWorkspace }) {
 
   const [newTokenReveal, setNewTokenReveal] = useState(null);
   const [copied, setCopied] = useState(false);
+
+  const [chForm, setChForm] = useState({
+    channel_type: 'email',
+    label: '',
+    target: '',
+    spike_multiplier: '2.00',
+    monthly_cap_usd: '25.00',
+    weekly_digest: true
+  });
 
   const [whForm, setWhForm] = useState({
     provider: 'aws',
@@ -59,14 +69,16 @@ export function RankingAndAlertsScreen({ sites, onRefreshWorkspace }) {
     setLoading(true);
     setError('');
     try {
-      const [rk, al, ep] = await Promise.all([
+      const [rk, al, ep, pr] = await Promise.all([
         api.getCostRanking(rankBy),
         api.listBudgetAlerts(),
-        api.listWebhookEndpoints()
+        api.listWebhookEndpoints(),
+        api.listAlertChannels().catch(() => ({ effective_plan: 'free', radar: null, channels: [] }))
       ]);
       setRanking(rk);
       setAlertsData(al);
       setEndpoints(ep.endpoints || []);
+      setProactive(pr || { effective_plan: 'free', radar: null, channels: [] });
     } catch (e) {
       setError(e.message);
     } finally {
@@ -162,6 +174,85 @@ export function RankingAndAlertsScreen({ sites, onRefreshWorkspace }) {
     }
   }
 
+  async function handleCreateChannel(e) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy('ch-add');
+    setError('');
+    setMessage('');
+    try {
+      await api.createAlertChannel(chForm);
+      setChForm((prev) => ({ ...prev, label: '', target: '' }));
+      markSent('ch-add');
+      setMessage('Proactive spend-spike alert channel saved.');
+      await loadAll();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function handleToggleChannel(ch) {
+    setBusy(`ch-tog-${ch.id}`);
+    setError('');
+    try {
+      await api.updateAlertChannel(ch.id, { enabled: !ch.enabled });
+      await loadAll();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function handleTestChannel(ch) {
+    setBusy(`ch-test-${ch.id}`);
+    setError('');
+    setMessage('');
+    try {
+      const res = await api.testAlertChannel(ch.id);
+      markSent(`ch-test-${ch.id}`);
+      setMessage(`Test alert delivered to "${ch.label}" (${res.delivery || 'sent'}).`);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function handleDeleteChannel(ch) {
+    if (!window.confirm(`Delete proactive alert channel "${ch.label}"?`)) return;
+    setBusy(`ch-del-${ch.id}`);
+    setError('');
+    try {
+      await api.deleteAlertChannel(ch.id);
+      await loadAll();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function handleEvaluateChannels() {
+    setBusy('ch-eval');
+    setError('');
+    setMessage('');
+    try {
+      const res = await api.evaluateAlertChannels();
+      markSent('ch-eval');
+      setMessage(
+        `Checked ${res.checked} active channel(s): ${res.triggered} threshold hit(s), ${res.sent} notification(s) sent${res.cooldown_skipped ? ` (${res.cooldown_skipped} in 12h cooldown)` : ''}.`
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
   function copyWebhookToken() {
     if (!newTokenReveal?.raw_token) return;
     navigator.clipboard
@@ -245,7 +336,8 @@ export function RankingAndAlertsScreen({ sites, onRefreshWorkspace }) {
           onChange={setTab}
           options={[
             { value: 'ranking', label: `Site Ranking (${items.length})` },
-            { value: 'alerts', label: `Budget Alerts (${unackedCount})` }
+            { value: 'alerts', label: `Budget Alerts (${unackedCount})` },
+            { value: 'proactive', label: `Proactive Alerts (${(proactive.channels || []).length})` }
           ]}
         />
 
@@ -365,6 +457,243 @@ export function RankingAndAlertsScreen({ sites, onRefreshWorkspace }) {
                 })}
               </tbody>
             </table>
+          </div>
+        </div>
+      ) : tab === 'proactive' ? (
+        <div style={{ display: 'grid', gap: 20 }}>
+          <div className="sheet">
+            <div className="sheet-head">
+              <div>
+                <h2 className="sheet-title">Live Spend-Spike Radar</h2>
+                <div className="field-hint">
+                  Compares today&apos;s UTC spend against your 7-day rolling daily average and monthly cap across Email (Brevo), Slack, Discord, Telegram, and custom webhooks.
+                </div>
+              </div>
+              <button
+                type="button"
+                className={`btn btn-sm ${sentKey === 'ch-eval' ? 'btn-sent' : ''}`}
+                disabled={busy === 'ch-eval'}
+                onClick={handleEvaluateChannels}
+              >
+                {busy === 'ch-eval' ? 'Evaluating...' : sentKey === 'ch-eval' ? '✓ Evaluated' : 'Check & Notify Now'}
+              </button>
+            </div>
+            <div className="summary-strip" style={{ marginBottom: 0, border: 'none', borderRadius: 0 }}>
+              <div className="summary-cell">
+                <div className="cell-label">Today&apos;s Spend (UTC)</div>
+                <div className="cell-figure" style={{ fontSize: 22 }}>
+                  {fmt(proactive.radar?.today_usd || 0, 2)}
+                </div>
+                <div className="cell-sub mono">7-day avg: {fmt(proactive.radar?.avg_7d_usd || 0, 2)}/day</div>
+              </div>
+              <div className="summary-cell">
+                <div className="cell-label">Daily Spike Ratio</div>
+                <div
+                  className="cell-figure"
+                  style={{ fontSize: 22, color: proactive.radar?.is_spiking ? 'var(--err)' : 'var(--ok)' }}
+                >
+                  {proactive.radar?.spike_ratio || '0.00'}x
+                </div>
+                <div className="cell-sub">
+                  {proactive.radar?.is_spiking ? 'Above 2.0x daily baseline' : 'Within normal daily baseline'}
+                </div>
+              </div>
+              <div className="summary-cell">
+                <div className="cell-label">MTD Spend Monitored</div>
+                <div className="cell-figure" style={{ fontSize: 22 }}>
+                  {fmt(proactive.radar?.mtd_usd || 0, 2)}
+                </div>
+                <div className="cell-sub">12h cooldown prevents duplicate alert spam</div>
+              </div>
+            </div>
+          </div>
+
+          <div className="split-2">
+            <div className="sheet">
+              <div className="sheet-head">
+                <h2 className="sheet-title">Add Proactive Alert Channel</h2>
+                <span className="tag">{(proactive.effective_plan || 'free').toUpperCase()}</span>
+              </div>
+              <div className="sheet-body">
+                <form onSubmit={handleCreateChannel}>
+                  <div className="form-grid-2">
+                    <div className="field">
+                      <label htmlFor="ch-type">Channel Type</label>
+                      <select
+                        id="ch-type"
+                        className="select"
+                        value={chForm.channel_type}
+                        onChange={(e) => setChForm({ ...chForm, channel_type: e.target.value, target: '' })}
+                      >
+                        <option value="email">Email (Brevo HTTPS — Free &amp; Paid)</option>
+                        <option value="slack">Slack Incoming Webhook (Pro+)</option>
+                        <option value="discord">Discord Webhook (Pro+)</option>
+                        <option value="telegram">Telegram Chat ID (Pro+)</option>
+                        <option value="webhook">Custom HTTPS Webhook (Pro+)</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="ch-lbl">Label</label>
+                      <input
+                        id="ch-lbl"
+                        className="input"
+                        required
+                        placeholder="e.g. Founder Spike Alert"
+                        value={chForm.label}
+                        onChange={(e) => setChForm({ ...chForm, label: e.target.value })}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <label htmlFor="ch-tgt">
+                      {chForm.channel_type === 'email'
+                        ? 'Recipient Email Address'
+                        : chForm.channel_type === 'telegram'
+                        ? 'Telegram Chat ID (bot token lives in .env TELEGRAM_BOT_TOKEN)'
+                        : 'Public HTTPS Webhook URL'}
+                    </label>
+                    <input
+                      id="ch-tgt"
+                      className="input mono"
+                      required
+                      type={chForm.channel_type === 'email' ? 'email' : 'text'}
+                      placeholder={
+                        chForm.channel_type === 'email'
+                          ? 'you@domain.com'
+                          : chForm.channel_type === 'slack'
+                          ? 'https://hooks.slack.com/services/...'
+                          : chForm.channel_type === 'discord'
+                          ? 'https://discord.com/api/webhooks/...'
+                          : chForm.channel_type === 'telegram'
+                          ? '123456789 or -1001234567890'
+                          : 'https://your-ops-hook.example.com/mic-alert'
+                      }
+                      value={chForm.target}
+                      onChange={(e) => setChForm({ ...chForm, target: e.target.value })}
+                    />
+                  </div>
+
+                  <div className="form-grid-2">
+                    <div className="field">
+                      <label htmlFor="ch-mult">Daily Spike Multiplier (x avg)</label>
+                      <input
+                        id="ch-mult"
+                        className="input mono"
+                        required
+                        value={chForm.spike_multiplier}
+                        onChange={(e) => setChForm({ ...chForm, spike_multiplier: e.target.value })}
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="ch-cap">Monthly Cap (USD, 0 = off)</label>
+                      <input
+                        id="ch-cap"
+                        className="input mono"
+                        value={chForm.monthly_cap_usd}
+                        onChange={(e) => setChForm({ ...chForm, monthly_cap_usd: e.target.value })}
+                      />
+                    </div>
+                  </div>
+
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, marginBottom: 14, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={chForm.weekly_digest}
+                      onChange={(e) => setChForm({ ...chForm, weekly_digest: e.target.checked })}
+                    />
+                    <span>Include weekly Monday morning spend &amp; savings digest</span>
+                  </label>
+
+                  <button
+                    type="submit"
+                    className={`btn ${sentKey === 'ch-add' ? 'btn-sent' : ''}`}
+                    disabled={busy === 'ch-add'}
+                  >
+                    {busy === 'ch-add' ? 'Saving...' : sentKey === 'ch-add' ? '✓ Channel Added' : 'Save Alert Channel'}
+                  </button>
+                </form>
+              </div>
+            </div>
+
+            <div className="sheet">
+              <div className="sheet-head">
+                <h2 className="sheet-title">Configured Channels ({(proactive.channels || []).length})</h2>
+              </div>
+              {(proactive.channels || []).length === 0 ? (
+                <div className="sheet-body" style={{ color: 'var(--ink-3)', fontSize: 13 }}>
+                  No proactive channels configured yet. Add your email on the left and click <strong>Send Test</strong> to verify instant Brevo delivery.
+                </div>
+              ) : (
+                <div className="table-scroll">
+                  <table className="ledger-table">
+                    <thead>
+                      <tr>
+                        <th>Channel</th>
+                        <th>Triggers</th>
+                        <th>Status</th>
+                        <th className="num">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(proactive.channels || []).map((ch) => (
+                        <tr key={ch.id}>
+                          <td>
+                            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                              <span className="tag">{String(ch.channel_type || '').toUpperCase()}</span>
+                              <strong>{ch.label}</strong>
+                            </div>
+                            <div className="field-hint mono" style={{ marginTop: 3 }}>
+                              {ch.target_display}
+                            </div>
+                          </td>
+                          <td className="mono" style={{ fontSize: 12 }}>
+                            &ge;{ch.spike_multiplier}x spike
+                            <div className="field-hint">
+                              Cap: {Number(ch.monthly_cap_usd || 0) > 0 ? fmt(ch.monthly_cap_usd, 2) : 'Off'}
+                              {ch.weekly_digest ? ' · Weekly digest' : ''}
+                            </div>
+                          </td>
+                          <td>
+                            <span className={`tag ${ch.enabled ? 'tag-ok' : ''}`}>
+                              {ch.enabled ? 'active' : 'paused'}
+                            </span>
+                          </td>
+                          <td className="num" style={{ whiteSpace: 'nowrap' }}>
+                            <div style={{ display: 'inline-flex', gap: 6 }}>
+                              <button
+                                type="button"
+                                className={`btn btn-outline btn-sm ${sentKey === `ch-test-${ch.id}` ? 'btn-sent' : ''}`}
+                                disabled={busy === `ch-test-${ch.id}`}
+                                onClick={() => handleTestChannel(ch)}
+                              >
+                                {busy === `ch-test-${ch.id}` ? 'Sending...' : sentKey === `ch-test-${ch.id}` ? '✓ Sent' : 'Test'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-outline btn-sm"
+                                disabled={busy === `ch-tog-${ch.id}`}
+                                onClick={() => handleToggleChannel(ch)}
+                              >
+                                {ch.enabled ? 'Pause' : 'Resume'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                disabled={busy === `ch-del-${ch.id}`}
+                                onClick={() => handleDeleteChannel(ch)}
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       ) : (

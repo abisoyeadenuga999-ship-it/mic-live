@@ -74,6 +74,71 @@ func SendPasswordResetEmail(toEmail, toName, code string) (bool, error) {
 	)
 }
 
+// SendAlertEmail sends a proactive spend-spike or weekly digest email via Brevo HTTPS / Resend / SMTP (AI-8).
+func SendAlertEmail(toEmail, subject, headline string, lines []string) (bool, error) {
+	cleanSubj := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(subject, "\r", ""), "\n", ""))
+	if cleanSubj == "" {
+		cleanSubj = "MIC Cost Alert"
+	}
+	textParts := append([]string{headline, ""}, lines...)
+	textParts = append(textParts, "", "View your live ledger: https://mic-live.onrender.com/app", "MIC — My Incurred Cost")
+	textBody := strings.Join(textParts, "\r\n")
+
+	var htmlItems strings.Builder
+	for _, ln := range lines {
+		htmlItems.WriteString(`<p style="margin:0 0 8px;color:#111315;font-size:14px;line-height:1.5;">` + html.EscapeString(ln) + `</p>`)
+	}
+	htmlBody := fmt.Sprintf(`<!doctype html>
+<html><body style="margin:0;padding:24px;background:#f6f7f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111315;">
+  <div style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #dfe3e8;border-radius:8px;padding:26px;">
+    <div style="font-family:ui-monospace,Menlo,monospace;font-weight:700;font-size:18px;letter-spacing:0.06em;margin-bottom:14px;">MI<span style="color:#dc2626;">C</span></div>
+    <h2 style="margin:0 0 12px;font-size:16px;color:#111315;">%s</h2>
+    %s
+    <div style="margin-top:18px;padding-top:14px;border-top:1px solid #dfe3e8;font-size:12px;color:#6e7781;">
+      Open dashboard: <a href="https://mic-live.onrender.com/app/ranking" style="color:#111315;">https://mic-live.onrender.com/app/ranking</a>
+    </div>
+  </div>
+</body></html>`, html.EscapeString(headline), htmlItems.String())
+
+	fromName := strings.TrimSpace(os.Getenv("OTP_FROM_NAME"))
+	if fromName == "" {
+		fromName = "Myincurredcost"
+	}
+	fromEmail := strings.TrimSpace(os.Getenv("OTP_FROM_EMAIL"))
+	if fromEmail == "" {
+		fromEmail = strings.TrimSpace(os.Getenv("SMTP_FROM"))
+	}
+
+	if brevoKey := strings.TrimSpace(os.Getenv("BREVO_API_KEY")); brevoKey != "" && fromEmail != "" {
+		if err := sendViaBrevoHTTPS(brevoKey, fromName, fromEmail, toEmail, "", cleanSubj, textBody, htmlBody); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if resendKey := strings.TrimSpace(os.Getenv("RESEND_API_KEY")); resendKey != "" && fromEmail != "" {
+		if err := sendViaResendHTTPS(resendKey, fromName, fromEmail, toEmail, cleanSubj, textBody, htmlBody); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	host := strings.TrimSpace(os.Getenv("SMTP_HOST"))
+	port := strings.TrimSpace(os.Getenv("SMTP_PORT"))
+	user := strings.TrimSpace(os.Getenv("SMTP_USER"))
+	pass := os.Getenv("SMTP_PASS")
+	from := strings.TrimSpace(os.Getenv("SMTP_FROM"))
+	if port == "" {
+		port = "465"
+	}
+	if from == "" {
+		from = user
+	}
+	if host == "" || user == "" || pass == "" {
+		log.Printf("[MIC-ALERT] %s -> %s: %s", cleanSubj, toEmail, headline)
+		return false, nil
+	}
+	return sendViaSMTP(host, port, user, pass, from, fromName, toEmail, cleanSubj, textBody)
+}
+
 func sendOTPEmail(toEmail, toName, code, subject, plainLead, htmlLead, footerNote, logKind string) (bool, error) {
 	cleanName := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(toName, "\r", ""), "\n", ""))
 	greeting := "Hello,"

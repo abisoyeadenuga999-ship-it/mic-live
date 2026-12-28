@@ -211,9 +211,17 @@ export const api = {
   adminUnlockOTP: (email) =>
     request('/api/admin/otp/unlock', { method: 'POST', body: JSON.stringify({ email }) }),
 
-  // AI-7 & AI-9: Multi-Currency FX Rates & Freemium Billing Plan
+  // AI-7, AI-8 & AI-9: Multi-Currency FX Rates, Proactive Spike/Digest Alerts & Billing Plan
   getCurrencyRates: () => request('/api/currency/rates'),
   getBillingPlan: () => request('/api/billing/plan'),
+  listAlertChannels: () => request('/api/alerts/channels'),
+  createAlertChannel: (payload) =>
+    request('/api/alerts/channels', { method: 'POST', body: JSON.stringify(payload) }),
+  updateAlertChannel: (id, payload) =>
+    request(`/api/alerts/channels/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteAlertChannel: (id) => request(`/api/alerts/channels/${id}`, { method: 'DELETE' }),
+  testAlertChannel: (id) => request(`/api/alerts/channels/${id}/test`, { method: 'POST' }),
+  evaluateAlertChannels: () => request('/api/alerts/channels/evaluate', { method: 'POST' }),
 
   // Ps6 #2: Live Active Visitors & Cost-per-Visitor
   getVisitors: (siteId = '') =>
