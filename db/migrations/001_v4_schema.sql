@@ -10,8 +10,10 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash      text NOT NULL,
     name               text NOT NULL DEFAULT '',
     raw_retention_days integer NOT NULL DEFAULT 90 CHECK (raw_retention_days >= 1),
+    suspended_at       timestamptz,
     created_at         timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_at timestamptz;
 
 -- Dashboard login sessions (stores SHA-256 hash of bearer/cookie token only)
 CREATE TABLE IF NOT EXISTS sessions (
@@ -47,17 +49,38 @@ CREATE TABLE IF NOT EXISTS password_resets (
     last_sent_at    timestamptz NOT NULL DEFAULT now()
 );
 
--- 2. Sites (each site maps to a cloud tag key + value)
+-- 2. Sites (each site maps to a cloud tag key + value; pulse_token is a public non-secret visitor beacon ID)
 CREATE TABLE IF NOT EXISTS sites (
     id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id         uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     name            text NOT NULL,
     cloud_tag_key   text NOT NULL,
     cloud_tag_value text NOT NULL,
+    pulse_token     text NOT NULL DEFAULT ('mic_pub_' || encode(gen_random_bytes(8), 'hex')),
     created_at      timestamptz NOT NULL DEFAULT now(),
     UNIQUE (user_id, cloud_tag_key, cloud_tag_value)
 );
+ALTER TABLE sites ADD COLUMN IF NOT EXISTS pulse_token text;
+UPDATE sites SET pulse_token = 'mic_pub_' || encode(gen_random_bytes(8), 'hex') WHERE pulse_token IS NULL;
+ALTER TABLE sites ALTER COLUMN pulse_token SET DEFAULT ('mic_pub_' || encode(gen_random_bytes(8), 'hex'));
+ALTER TABLE sites ALTER COLUMN pulse_token SET NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_sites_user_id ON sites(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sites_pulse_token ON sites(pulse_token);
+
+-- 15. Privacy-First Live Active Visitors (Ps6 #2: daily-salted SHA-256 hash only, zero cookies, zero raw IPs)
+CREATE TABLE IF NOT EXISTS site_visitors (
+    id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    site_id      uuid NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    visitor_hash text NOT NULL,
+    day_utc      date NOT NULL,
+    last_path    text NOT NULL DEFAULT '/',
+    first_seen   timestamptz NOT NULL DEFAULT now(),
+    last_seen_at timestamptz NOT NULL DEFAULT now(),
+    hits         integer NOT NULL DEFAULT 1,
+    UNIQUE (site_id, visitor_hash, day_utc)
+);
+CREATE INDEX IF NOT EXISTS idx_site_visitors_active ON site_visitors(site_id, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_site_visitors_day ON site_visitors(site_id, day_utc DESC);
 
 -- 3. Customers (optional, Phase 3 internal tracking)
 CREATE TABLE IF NOT EXISTS customers (

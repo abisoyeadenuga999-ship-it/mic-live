@@ -698,6 +698,20 @@ select {
   color: var(--err);
 }
 
+.live-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  flex-shrink: 0;
+}
+
+.live-dot.on {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-bg);
+}
+
 /* Public Page Body */
 .pub-container {
   max-width: 1120px;

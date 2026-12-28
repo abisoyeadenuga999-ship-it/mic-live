@@ -361,11 +361,12 @@ func RunRetentionCleanupForUser(ctx context.Context, db *sql.DB, filterUserID st
 	} else {
 		_, _ = db.ExecContext(ctx, `DELETE FROM refresh_snapshots WHERE taken_at < now() - interval '30 days'`)
 		_, _ = db.ExecContext(ctx, `DELETE FROM usage_rollups WHERE granularity = 'hour' AND bucket_start < now() - interval '13 months'`)
-		// TB-6: Prune expired sessions, abandoned signup/reset OTP rows, and old acknowledged alerts to prevent DB bloat.
+		// TB-6: Prune expired sessions, abandoned signup/reset OTP rows, old acknowledged alerts, and >400d visitor rows.
 		_, _ = db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at < now()`)
 		_, _ = db.ExecContext(ctx, `DELETE FROM signup_verifications WHERE expires_at < now() - interval '1 day'`)
 		_, _ = db.ExecContext(ctx, `DELETE FROM password_resets WHERE expires_at < now() - interval '1 day'`)
 		_, _ = db.ExecContext(ctx, `DELETE FROM budget_alerts WHERE acknowledged_at IS NOT NULL AND acknowledged_at < now() - interval '180 days'`)
+		_, _ = db.ExecContext(ctx, `DELETE FROM site_visitors WHERE day_utc < (now() AT TIME ZONE 'UTC')::date - 400`)
 	}
 
 	return n, nil

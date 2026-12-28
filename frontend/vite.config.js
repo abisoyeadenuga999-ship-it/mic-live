@@ -14,6 +14,10 @@ export default defineConfig({
       '/api': {
         target: process.env.VITE_PROXY_TARGET || 'http://api:8080',
         changeOrigin: true
+      },
+      '/pulse.js': {
+        target: process.env.VITE_PROXY_TARGET || 'http://api:8080',
+        changeOrigin: true
       }
     }
   }

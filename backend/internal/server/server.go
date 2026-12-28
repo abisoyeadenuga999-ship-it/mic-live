@@ -43,6 +43,8 @@ type Server struct {
 	allowedOrigins    map[string]bool
 	allowLocalDevCORS bool
 	trustProxy        bool
+	adminEmails       map[string]bool
+	pulseSalt         string
 	mux               *http.ServeMux
 
 	rlMu       sync.Mutex
@@ -61,6 +63,8 @@ func New(db *sql.DB, frontendOrigin string) *Server {
 		allowedOrigins:    allowedOrigins,
 		allowLocalDevCORS: allowLocal,
 		trustProxy:        trustProxy,
+		adminEmails:       parseAdminEmails(),
+		pulseSalt:         initPulseSalt(),
 		mux:               http.NewServeMux(),
 		rlState:           make(map[string]rateBucket),
 		loginFails:        make(map[string]rateBucket),
@@ -359,6 +363,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/alerts/webhooks/{id}", s.requireUser(s.handleRevokeWebhookEndpoint))
 	s.mux.HandleFunc("POST /api/alerts/test", s.requireUser(s.handleSendTestAlert))
 	s.mux.HandleFunc("POST /api/webhooks/budget-alerts", s.handleInboundBudgetAlertWebhook)
+
+	// Ps6 #1: Owner Admin Console (guarded by MIC_ADMIN_EMAILS)
+	s.mux.HandleFunc("GET /api/admin/overview", s.requireAdmin(s.handleAdminOverview))
+	s.mux.HandleFunc("POST /api/admin/users/{id}/suspend", s.requireAdmin(s.handleAdminSuspendUser))
+	s.mux.HandleFunc("POST /api/admin/users/{id}/unsuspend", s.requireAdmin(s.handleAdminUnsuspendUser))
+	s.mux.HandleFunc("DELETE /api/admin/users/{id}", s.requireAdmin(s.handleAdminDeleteUser))
+	s.mux.HandleFunc("POST /api/admin/otp/unlock", s.requireAdmin(s.handleAdminUnlockOTP))
+
+	// Ps6 #2: Live Active Visitors & Cost-per-Visitor (pulse.js)
+	s.mux.HandleFunc("GET /pulse.js", s.handlePulseScript)
+	s.mux.HandleFunc("POST /api/pulse", s.handlePulseBeacon)
+	s.mux.HandleFunc("GET /api/visitors", s.requireUser(s.handleGetVisitors))
+	s.mux.HandleFunc("POST /api/visitors/test", s.requireUser(s.handleTestVisitorPing))
 }
 
 func (s *Server) withBodyLimit(next http.Handler) http.Handler {
@@ -381,6 +398,19 @@ func (s *Server) rateLimitAuth(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Ps6 #2: Public anonymous visitor beacon must accept cross-origin POSTs from embedded sites (never credentials).
+		if r.URL.Path == "/api/pulse" {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		w.Header().Add("Vary", "Origin")
 		origin := r.Header.Get("Origin")
 		if origin != "" {
@@ -413,9 +443,12 @@ func (s *Server) requireUser(next http.HandlerFunc) http.HandlerFunc {
 		tokenHash := auth.HashToken(rawToken)
 		var userID string
 		err := s.db.QueryRowContext(r.Context(), `
-			SELECT user_id
-			FROM sessions
-			WHERE token_hash = $1 AND expires_at > now()
+			SELECT sess.user_id
+			FROM sessions sess
+			JOIN users u ON u.id = sess.user_id
+			WHERE sess.token_hash = $1
+			  AND sess.expires_at > now()
+			  AND u.suspended_at IS NULL
 		`, tokenHash).Scan(&userID)
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "invalid or expired session")
@@ -774,16 +807,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var userID, pwHash, name string
 	var retentionDays int
 	var createdAt time.Time
+	var suspendedAt sql.NullTime
 	err := s.db.QueryRowContext(r.Context(), `
-		SELECT id, password_hash, name, raw_retention_days, created_at
+		SELECT id, password_hash, name, raw_retention_days, created_at, suspended_at
 		FROM users
 		WHERE email = $1
-	`, email).Scan(&userID, &pwHash, &name, &retentionDays, &createdAt)
+	`, email).Scan(&userID, &pwHash, &name, &retentionDays, &createdAt, &suspendedAt)
 	if errors.Is(err, sql.ErrNoRows) || err != nil || !auth.CheckPassword(pwHash, req.Password) {
 		if email != "" {
 			s.recordLoginFailure(email)
 		}
 		writeError(w, http.StatusUnauthorized, "Invalid email or password")
+		return
+	}
+	if suspendedAt.Valid {
+		writeError(w, http.StatusForbidden, "This account has been suspended. Contact the administrator for assistance.")
 		return
 	}
 	if email != "" {
@@ -1078,6 +1116,7 @@ func (s *Server) issueSessionResponse(
 			"email":              email,
 			"name":               name,
 			"raw_retention_days": retentionDays,
+			"is_admin":           s.isAdminEmail(email),
 			"created_at":         createdAt,
 		},
 	})
@@ -1119,6 +1158,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"email":              email,
 		"name":               name,
 		"raw_retention_days": retentionDays,
+		"is_admin":           s.isAdminEmail(email),
 		"created_at":         createdAt,
 	})
 }
@@ -1163,6 +1203,7 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		"email":              email,
 		"name":               name,
 		"raw_retention_days": days,
+		"is_admin":           s.isAdminEmail(email),
 		"created_at":         createdAt,
 	})
 }
@@ -1253,7 +1294,7 @@ type sitePayload struct {
 func (s *Server) handleListSites(w http.ResponseWriter, r *http.Request) {
 	userID := currentUserID(r)
 	rows, err := s.db.QueryContext(r.Context(), `
-		SELECT id, name, cloud_tag_key, cloud_tag_value, created_at
+		SELECT id, name, cloud_tag_key, cloud_tag_value, pulse_token, created_at
 		FROM sites
 		WHERE user_id = $1
 		ORDER BY created_at ASC
@@ -1266,9 +1307,9 @@ func (s *Server) handleListSites(w http.ResponseWriter, r *http.Request) {
 
 	sites := make([]map[string]any, 0)
 	for rows.Next() {
-		var id, name, tagKey, tagVal string
+		var id, name, tagKey, tagVal, pulseToken string
 		var createdAt time.Time
-		if err := rows.Scan(&id, &name, &tagKey, &tagVal, &createdAt); err != nil {
+		if err := rows.Scan(&id, &name, &tagKey, &tagVal, &pulseToken, &createdAt); err != nil {
 			writeError(w, http.StatusInternalServerError, "Failed to read site row")
 			return
 		}
@@ -1277,6 +1318,7 @@ func (s *Server) handleListSites(w http.ResponseWriter, r *http.Request) {
 			"name":            name,
 			"cloud_tag_key":   tagKey,
 			"cloud_tag_value": tagVal,
+			"pulse_token":     pulseToken,
 			"created_at":      createdAt,
 		})
 	}
@@ -1298,13 +1340,13 @@ func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var id string
+	var id, pulseToken string
 	var createdAt time.Time
 	err := s.db.QueryRowContext(r.Context(), `
 		INSERT INTO sites (user_id, name, cloud_tag_key, cloud_tag_value)
 		VALUES ($1, $2, $3, $4)
-		RETURNING id, created_at
-	`, userID, name, tagKey, tagVal).Scan(&id, &createdAt)
+		RETURNING id, pulse_token, created_at
+	`, userID, name, tagKey, tagVal).Scan(&id, &pulseToken, &createdAt)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			writeError(w, http.StatusConflict, "A site with that tag key and value already exists")
@@ -1327,6 +1369,7 @@ func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 		"name":            name,
 		"cloud_tag_key":   tagKey,
 		"cloud_tag_value": tagVal,
+		"pulse_token":     pulseToken,
 		"created_at":      createdAt,
 	})
 }

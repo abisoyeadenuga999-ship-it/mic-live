@@ -23,6 +23,8 @@ import { APIKeysScreen, LiveUsageScreen } from './pages/Phase2Pages';
 import { RatesAndMarginsScreen } from './pages/Phase3Pages';
 import { CrossCheckScreen } from './pages/Phase4Pages';
 import { RankingAndAlertsScreen } from './pages/Phase5Pages';
+import { VisitorsScreen } from './pages/VisitorsPage';
+import { AdminConsoleScreen } from './pages/AdminPage';
 import { ShimmerRows } from './components/MicroUI';
 
 const PAGE_TITLES = {
@@ -35,12 +37,14 @@ const PAGE_TITLES = {
   '/app': 'Overview | MIC',
   '/app/ledger': 'Daily Ledger | MIC',
   '/app/usage': 'Live Usage | MIC',
+  '/app/visitors': 'Live Visitors | MIC',
   '/app/rates': 'Rates & Margins | MIC',
   '/app/crosscheck': 'Cross-Check | MIC',
   '/app/ranking': 'Ranking & Alerts | MIC',
   '/app/sites': 'Sites & Tags | MIC',
   '/app/keys': 'Site API Keys | MIC',
   '/app/integrations': 'Cloud Connections | MIC',
+  '/app/admin': 'Owner Admin | MIC',
   '/app/settings': 'Settings | MIC'
 };
 
@@ -58,6 +62,7 @@ export default function App() {
   const [apiKeys, setApiKeys] = useState([]);
   const [crosscheck, setCrosscheck] = useState(null);
   const [unackedAlerts, setUnackedAlerts] = useState(0);
+  const [activeVisitorsNow, setActiveVisitorsNow] = useState(0);
   const [lastRawKey, setLastRawKey] = useState('');
   const [quickSyncing, setQuickSyncing] = useState(false);
 
@@ -114,14 +119,15 @@ export default function App() {
 
   const refreshWorkspace = useCallback(async () => {
     try {
-      const [c, d, s, i, k, cc, al] = await Promise.all([
+      const [c, d, s, i, k, cc, al, vis] = await Promise.all([
         api.getCurrentCosts(),
         api.getDailyCosts(),
         api.listSites(),
         api.listIntegrations(),
         api.listKeys(),
         api.getCrossCheck().catch(() => null),
-        api.listBudgetAlerts().catch(() => null)
+        api.listBudgetAlerts().catch(() => null),
+        api.getVisitors().catch(() => null)
       ]);
       setCosts(c);
       setDaily(d);
@@ -130,6 +136,7 @@ export default function App() {
       setApiKeys(k.keys || []);
       if (cc) setCrosscheck(cc);
       if (al) setUnackedAlerts(Number(al.unacknowledged_count || 0));
+      if (vis) setActiveVisitorsNow(Number(vis.summary?.active_now || 0));
     } catch {
       // Quiet background guard so transient reload hiccups never flash raw errors
     }
@@ -226,12 +233,14 @@ export default function App() {
       { to: '/app', label: 'Overview' },
       { to: '/app/ledger', label: 'Daily Ledger', count: daily?.days?.length || 0 },
       { to: '/app/usage', label: 'Live Usage' },
+      { to: '/app/visitors', label: 'Live Visitors', count: activeVisitorsNow, live: activeVisitorsNow > 0 },
       { to: '/app/rates', label: 'Rates & Margins' },
       { to: '/app/crosscheck', label: 'Cross-Check', count: mismatchCount, alert: mismatchCount > 0 },
       { to: '/app/ranking', label: 'Ranking & Alerts', count: unackedAlerts, alert: unackedAlerts > 0 },
       { to: '/app/sites', label: 'Sites & Tags', count: sites.length },
       { to: '/app/keys', label: 'Site API Keys', count: activeKeyCount },
       { to: '/app/integrations', label: 'Cloud Connections', count: integrations.length },
+      ...(user.is_admin ? [{ to: '/app/admin', label: 'Owner Admin' }] : []),
       { to: '/app/settings', label: 'Settings' }
     ];
     const currentNav = navItems.find((item) => item.to === path) || navItems[0];
@@ -340,7 +349,7 @@ export default function App() {
                 >
                   <span>{item.label}</span>
                   {typeof item.count === 'number' && (
-                    <span className={`tag ${item.alert ? 'tag-err' : ''}`}>{item.count}</span>
+                    <span className={`tag ${item.alert ? 'tag-err' : item.live ? 'tag-ok' : ''}`}>{item.count}</span>
                   )}
                 </button>
               ))}
@@ -404,6 +413,8 @@ export default function App() {
               navigate={navigate}
               lastCreatedRawKey={lastRawKey}
             />
+          ) : path === '/app/visitors' ? (
+            <VisitorsScreen sites={sites} navigate={navigate} />
           ) : path === '/app/rates' ? (
             <RatesAndMarginsScreen sites={sites} />
           ) : path === '/app/crosscheck' ? (
@@ -422,6 +433,8 @@ export default function App() {
             />
           ) : path === '/app/integrations' ? (
             <IntegrationsScreen integrations={integrations} onRefresh={refreshWorkspace} />
+          ) : path === '/app/admin' ? (
+            <AdminConsoleScreen user={user} />
           ) : path === '/app/settings' ? (
             <SettingsScreen
               user={user}

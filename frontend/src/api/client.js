@@ -201,6 +201,20 @@ export const api = {
   sendTestAlert: (payload) =>
     request('/api/alerts/test', { method: 'POST', body: JSON.stringify(payload) }),
 
+  // Ps6 #1: Owner Admin Console
+  adminOverview: () => request('/api/admin/overview'),
+  adminSuspendUser: (id) => request(`/api/admin/users/${id}/suspend`, { method: 'POST' }),
+  adminUnsuspendUser: (id) => request(`/api/admin/users/${id}/unsuspend`, { method: 'POST' }),
+  adminDeleteUser: (id) => request(`/api/admin/users/${id}`, { method: 'DELETE' }),
+  adminUnlockOTP: (email) =>
+    request('/api/admin/otp/unlock', { method: 'POST', body: JSON.stringify({ email }) }),
+
+  // Ps6 #2: Live Active Visitors & Cost-per-Visitor
+  getVisitors: (siteId = '') =>
+    request(`/api/visitors${siteId ? `?site_id=${encodeURIComponent(siteId)}` : ''}`),
+  sendTestVisit: (payload) =>
+    request('/api/visitors/test', { method: 'POST', body: JSON.stringify(payload) }),
+
   sendEventWithKey: async (siteKey, payload) => {
     let res;
     try {
