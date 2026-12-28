@@ -58,6 +58,7 @@ type assistantSnapshot struct {
 	MonthlySavings   *big.Rat
 	AnnualSavings    *big.Rat
 	CheapestPlatform platformEstimate
+	Waste            wasteReport
 }
 
 func answerAssistantQuestion(question string, snap assistantSnapshot) assistantReply {
@@ -72,8 +73,69 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 		return false
 	}
 
+	// 0. Ps-7 Unused / Unneeded Cost Detector intent
+	if hasAny("not needed", "unneeded", "unused", "leaking", "leak", "wasting", "waste", "idle", "don't need", "dont need", "paying for nothing") {
+		if snap.Waste.TotalFindings == 0 {
+			return assistantReply{
+				Answer: fmt.Sprintf(
+					"Good news — the Unused Cost Detector scanned your %s cloud lines and found 0 unneeded idle services, flat-line zero-traffic charges, or duplicate stacks right now.",
+					snap.Period,
+				),
+				Highlights: []assistantHighlight{
+					{Label: "Unneeded Charges", Value: "0 found"},
+					{Label: "Projected / mo", Value: "$" + snap.ProjectedMonthly.FloatString(2)},
+				},
+				QuickLinks: []assistantLink{
+					{Label: "Open Savings & Waste Scan", To: "/app/savings"},
+				},
+				FollowUps: []string{
+					"How can I save money?",
+					"What is in Unallocated?",
+					"Give me a monthly summary",
+				},
+			}
+		}
+
+		lines := []string{
+			fmt.Sprintf(
+				"I detected %d unneeded/idle charge(s) leaking roughly $%s/mo ($%s/yr).",
+				snap.Waste.TotalFindings, snap.Waste.WastedMonthlyUSD, snap.Waste.WastedAnnualUSD,
+			),
+		}
+		if len(snap.Waste.Findings) > 0 {
+			top := snap.Waste.Findings[0]
+			lines = append(lines, fmt.Sprintf("Top leak: %s on %s (%s) — ~$%s/mo. %s", top.Title, top.SiteName, top.Provider, top.WastedMonthlyUSD, top.Reason))
+		}
+		if snap.Waste.LockedCount > 0 {
+			lines = append(lines, fmt.Sprintf("Plus %d additional unneeded charge(s) are locked on the Free plan — upgrade to Pro ($9/mo) to reveal every service name and teardown checklist.", snap.Waste.LockedCount))
+		} else if len(snap.Waste.Findings) > 1 {
+			next := snap.Waste.Findings[1]
+			lines = append(lines, fmt.Sprintf("Next leak: %s (~$%s/mo).", next.Title, next.WastedMonthlyUSD))
+		}
+
+		links := []assistantLink{{Label: "Inspect Unneeded Charges", To: "/app/savings"}}
+		if snap.Waste.LockedCount > 0 {
+			links = append(links, assistantLink{Label: "Unlock All on Pro", To: "/app/billing"})
+		}
+
+		return assistantReply{
+			Answer: strings.Join(lines, "\n\n"),
+			Highlights: []assistantHighlight{
+				{Label: "Leaks Found", Value: fmt.Sprintf("%d", snap.Waste.TotalFindings)},
+				{Label: "Est. Monthly Waste", Value: "$" + snap.Waste.WastedMonthlyUSD + "/mo"},
+				{Label: "Est. Annual Waste", Value: "$" + snap.Waste.WastedAnnualUSD + "/yr"},
+			},
+			QuickLinks: links,
+			FollowUps: []string{
+				"How can I save money?",
+				"What is in Unallocated?",
+				"Is my spend rising or dropping?",
+			},
+		}
+	}
+
 	// 1. Cheaper platform / Cost-saving intent
-	if hasAny("save", "saving", "cheaper", "cheap", "reduce", "cut", "switch", "vercel", "cloudflare", "vps", "cpanel", "optimize", "waste") && !hasAny("connect", "link", "setup", "how to add") {
+	if hasAny("save", "saving", "cheaper", "cheap", "reduce", "cut", "switch", "vercel", "cloudflare", "vps", "cpanel", "optimize") && !hasAny("connect", "link", "setup", "how to add") {
 		if len(snap.Recs) == 0 {
 			return assistantReply{
 				Answer: fmt.Sprintf(
@@ -530,6 +592,11 @@ func (s *Server) handleAssistantAsk(w http.ResponseWriter, r *http.Request) {
 			snap.CheapestPlatform = m
 			break
 		}
+	}
+
+	_, _, planLim := s.getUserPlanLimits(r.Context(), userID)
+	if wRep, wErr := s.computeWasteReport(r.Context(), userID, planLim.WasteDetectorFull); wErr == nil {
+		snap.Waste = wRep
 	}
 
 	reply := answerAssistantQuestion(q, snap)

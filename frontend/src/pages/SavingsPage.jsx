@@ -10,6 +10,14 @@ const CATEGORY_LABELS = {
   unit_economics: 'Unit Economics'
 };
 
+const WASTE_LABELS = {
+  hidden_idle_service: 'Idle Infrastructure',
+  flatline_burn: 'Flat-Line Zero-Traffic Charge',
+  duplicate_stack: 'Duplicate / Overlapping Service',
+  bloated_storage_logs: 'Old Logs / Snapshots Bloat',
+  orphaned_line: 'Untagged / Orphaned Service'
+};
+
 // Client-side instant "What-If" estimator matching the backend 5-platform model
 function estimatePlatforms(bwGB, storageGB, monthlyRequests) {
   const bw = Math.max(0, Number(bwGB) || 0);
@@ -80,6 +88,7 @@ function estimatePlatforms(bwGB, storageGB, monthlyRequests) {
 export function SavingsScreen({ navigate }) {
   const { symbol: currSymbol, isNonUSD, convert, fmt } = useCurrency();
   const [data, setData] = useState(null);
+  const [waste, setWaste] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [sim, setSim] = useState({ bw: '25', st: '5', req: '50000' });
@@ -89,8 +98,12 @@ export function SavingsScreen({ navigate }) {
     setLoading(true);
     setError('');
     try {
-      const res = await api.getSavings();
+      const [res, wRes] = await Promise.all([
+        api.getSavings(),
+        api.getWaste().catch(() => null)
+      ]);
       setData(res);
+      if (wRes) setWaste(wRes);
       if (res?.workload_inputs) {
         setSim({
           bw: String(res.workload_inputs.bandwidth_gb || '0'),
@@ -170,6 +183,127 @@ export function SavingsScreen({ navigate }) {
           <div className="cell-sub">12-month projected impact</div>
         </div>
       </section>
+
+      <div className="sheet" style={{ marginBottom: 22 }}>
+        <div className="sheet-head">
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <h2 className="sheet-title">Unused / Unneeded Cost Detector</h2>
+              <span className={`tag ${waste?.unlocked ? 'tag-ok' : 'tag-warn'}`}>
+                {waste?.unlocked
+                  ? 'PRO / AGENCY UNLOCKED'
+                  : waste?.locked_count > 0
+                  ? `FREE TEASER · 1 OF ${waste.total_findings} SHOWN`
+                  : 'PRO FEATURE'}
+              </span>
+            </div>
+            <div className="field-hint">
+              Scans every cloud billing line for idle NAT gateways, unused load balancers, flat-line zero-traffic charges, old logs, and duplicate stacks.
+            </div>
+          </div>
+          {Number(waste?.total_findings || 0) > 0 && (
+            <div style={{ textAlign: 'right' }}>
+              <div className="cell-label">Detected Monthly Leak</div>
+              <div className="mono" style={{ fontSize: 16, fontWeight: 700, color: 'var(--cost-red)' }}>
+                ~{fmt(waste?.wasted_monthly_usd || 0, 2)}/mo
+              </div>
+              <div className="field-hint mono">({fmt(waste?.wasted_annual_usd || 0, 2)}/yr)</div>
+            </div>
+          )}
+        </div>
+
+        {loading && !waste ? (
+          <ShimmerRows rows={3} />
+        ) : !waste || waste.total_findings === 0 ? (
+          <div className="sheet-body" style={{ color: 'var(--ink-2)', fontSize: 13.5 }}>
+            <strong>Zero unneeded line items detected.</strong> No idle NAT gateways, zero-traffic flat-line charges, or duplicate hosting stacks were found in your current {waste?.period || 'MTD'} billing lines.
+          </div>
+        ) : (
+          <div className="sheet-body" style={{ display: 'grid', gap: 14 }}>
+            {(waste.findings || []).map((f, idx) => (
+              <div key={f.id} className="savings-card">
+                <div className="savings-card-top">
+                  <div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 6 }}>
+                      <span className={`tag ${f.impact === 'high' ? 'tag-err' : 'tag-warn'}`}>
+                        {f.impact === 'high' ? 'High Waste' : 'Review'}
+                      </span>
+                      <span className="tag">{WASTE_LABELS[f.category] || f.category}</span>
+                      <span className="tag mono">{f.provider}</span>
+                      <span className="tag">{f.site_name}</span>
+                      {!waste.unlocked && idx === 0 && (
+                        <span className="tag tag-ok">Free Teaser Preview</span>
+                      )}
+                    </div>
+                    <h3 style={{ margin: '0 0 6px', fontSize: 15 }}>{f.title}</h3>
+                    <p style={{ margin: 0, color: 'var(--ink-2)', fontSize: 13.5 }}>{f.reason}</p>
+                  </div>
+
+                  <div className="savings-math-box">
+                    <div className="cell-label">Est. Unneeded Cost</div>
+                    <div className="mono" style={{ fontSize: 20, fontWeight: 700, color: 'var(--cost-red)' }}>
+                      ~{fmt(f.wasted_monthly_usd, 2)}/mo
+                    </div>
+                    <div className="field-hint mono" style={{ marginTop: 2 }}>
+                      {f.active_days} billing day(s) · MTD {fmt(f.mtd_usd, 2)}
+                    </div>
+                    <div className="field-hint mono">
+                      ({fmt(f.wasted_annual_usd, 2)}/yr)
+                    </div>
+                  </div>
+                </div>
+
+                {f.cleanup_steps && f.cleanup_steps.length > 0 && (
+                  <ol style={{ margin: '12px 0 0', paddingLeft: 20, display: 'grid', gap: 4, fontSize: 12.5, color: 'var(--ink-2)' }}>
+                    {f.cleanup_steps.map((st, sIdx) => (
+                      <li key={sIdx}>{st}</li>
+                    ))}
+                  </ol>
+                )}
+              </div>
+            ))}
+
+            {!waste.unlocked && (waste.locked_previews || []).length > 0 && (
+              <div className="waste-lock-box">
+                <div style={{ display: 'grid', gap: 8, marginBottom: 14 }}>
+                  {waste.locked_previews.map((lp) => (
+                    <div key={lp.id} className="waste-locked-row">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span className={`tag ${lp.impact === 'high' ? 'tag-err' : 'tag-warn'}`}>
+                          {lp.category_label}
+                        </span>
+                        <span className="waste-blur-bar" aria-hidden="true">Locked cloud service line</span>
+                        <span className="field-hint">{lp.hint}</span>
+                      </div>
+                      <div className="mono" style={{ fontWeight: 700, color: 'var(--cost-red)', whiteSpace: 'nowrap' }}>
+                        ~{fmt(lp.wasted_monthly_usd, 2)}/mo
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', paddingTop: 10, borderTop: '1px solid var(--line)' }}>
+                  <div>
+                    <strong style={{ fontSize: 14 }}>
+                      {waste.locked_count} more unneeded charge(s) hidden on Free
+                    </strong>
+                    <div className="field-hint" style={{ marginTop: 2 }}>
+                      Total detected leak: <strong className="mono">{fmt(waste.wasted_monthly_usd, 2)}/mo</strong> — upgrading to Pro ($9/mo · ₦15,000/mo) unlocks every service name &amp; step-by-step cleanup checklist.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => navigate('/app/billing')}
+                  >
+                    Unlock All on Pro &rarr;
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       <div className="sheet" style={{ marginBottom: 22 }}>
         <div className="sheet-head">

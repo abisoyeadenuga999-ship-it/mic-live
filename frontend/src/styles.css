@@ -1753,6 +1753,37 @@ pre.code-block-env {
   background: var(--warn);
 }
 
+/* Ps-7 Unused / Unneeded Cost Detector (Free Teaser Lock Box) */
+.waste-lock-box {
+  border: 1px dashed var(--line-strong);
+  border-radius: 8px;
+  background: var(--subtle);
+  padding: 14px 16px;
+}
+
+.waste-locked-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--sheet);
+}
+
+.waste-blur-bar {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 4px;
+  background: var(--subtle);
+  color: transparent;
+  text-shadow: 0 0 7px var(--ink-3);
+  user-select: none;
+  font-size: 12.5px;
+  font-family: var(--font-mono);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .reveal-item {
     opacity: 1;

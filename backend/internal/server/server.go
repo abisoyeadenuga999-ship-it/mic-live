@@ -378,8 +378,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/visitors", s.requireUser(s.handleGetVisitors))
 	s.mux.HandleFunc("POST /api/visitors/test", s.requireUser(s.handleTestVisitorPing))
 
-	// Ps6 #3, #4 & #5: Savings Suggestions, Trend Graphs & In-App Ledger Assistant
+	// Ps6 #3, #4, #5 & #7: Savings Suggestions, Trend Graphs, In-App Ledger Assistant & Unused Cost Detector
 	s.mux.HandleFunc("GET /api/savings", s.requireUser(s.handleGetSavings))
+	s.mux.HandleFunc("GET /api/waste", s.requireUser(s.handleGetWaste))
 	s.mux.HandleFunc("GET /api/trends", s.requireUser(s.handleGetTrends))
 	s.mux.HandleFunc("POST /api/assistant/ask", s.requireUser(s.handleAssistantAsk))
 

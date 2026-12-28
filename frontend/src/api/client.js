@@ -221,8 +221,9 @@ export const api = {
   sendTestVisit: (payload) =>
     request('/api/visitors/test', { method: 'POST', body: JSON.stringify(payload) }),
 
-  // Ps6 #3 & #4: Auto Cost-Saving Suggestions & Rising/Dropping Trend Graphs
+  // Ps6 #3, #4, #5 & #7: Auto Cost-Saving Suggestions, Unused Cost Detector & Trend Graphs
   getSavings: () => request('/api/savings'),
+  getWaste: () => request('/api/waste'),
   getTrends: ({ days = 30, siteId = '' } = {}) => {
     const params = new URLSearchParams();
     if (days) params.set('days', String(days));

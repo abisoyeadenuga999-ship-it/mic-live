@@ -3,10 +3,10 @@ import { api } from '../api/client';
 
 const STARTER_PROMPTS = [
   'Give me a monthly summary',
+  "What am I paying for that I don't need?",
   'How can I save money?',
   'Is my spend rising or dropping?',
-  'How many visitors are active right now?',
-  'What is in Unallocated?'
+  'How many visitors are active right now?'
 ];
 
 export function AssistantWidget({ navigate }) {

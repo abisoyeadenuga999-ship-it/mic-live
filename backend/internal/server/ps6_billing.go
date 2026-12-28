@@ -22,6 +22,7 @@ type PlanLimits struct {
 	MaxTrendDays       int  `json:"max_trend_days"`       // 14 or 90
 	MaxMonthlyVisitors int  `json:"max_monthly_visitors"` // -1 = unlimited
 	CustomFXEnabled    bool `json:"custom_fx_enabled"`
+	WasteDetectorFull  bool `json:"waste_detector_full"`  // Ps-7: Free gets teaser (top 1); Pro/Agency get full line-item detector
 	WhiteLabelReports  bool `json:"white_label_reports"`
 	AICircuitBreakers  bool `json:"ai_circuit_breakers"`
 }
@@ -35,6 +36,7 @@ func limitsForPlan(plan string) PlanLimits {
 			MaxTrendDays:       90,
 			MaxMonthlyVisitors: -1,
 			CustomFXEnabled:    true,
+			WasteDetectorFull:  true,
 			WhiteLabelReports:  true,
 			AICircuitBreakers:  true,
 		}
@@ -45,6 +47,7 @@ func limitsForPlan(plan string) PlanLimits {
 			MaxTrendDays:       90,
 			MaxMonthlyVisitors: 250000,
 			CustomFXEnabled:    true,
+			WasteDetectorFull:  true,
 			WhiteLabelReports:  false,
 			AICircuitBreakers:  false,
 		}
@@ -55,6 +58,7 @@ func limitsForPlan(plan string) PlanLimits {
 			MaxTrendDays:       14,
 			MaxMonthlyVisitors: 5000,
 			CustomFXEnabled:    false,
+			WasteDetectorFull:  false,
 			WhiteLabelReports:  false,
 			AICircuitBreakers:  false,
 		}
@@ -150,7 +154,7 @@ func (s *Server) handleGetBillingPlan(w http.ResponseWriter, r *http.Request) {
 			"price_ngn":    "₦0/mo",
 			"description":  "Try MIC Cloud in 60 seconds with real cost tracking and live visitors.",
 			"limits":       limitsForPlan("free"),
-			"features":     []string{"Up to 2 sites", "1 cloud or cPanel connection", "14-day rising/dropping trend graphs", "Up to 5,000 monthly visitors (pulse.js)", "Multi-currency display (reference FX)", "Ask MIC ledger assistant"},
+			"features":     []string{"Up to 2 sites", "1 cloud or cPanel connection", "14-day rising/dropping trend graphs", "Up to 5,000 monthly visitors (pulse.js)", "Multi-currency display (reference FX)", "Unneeded cost detector (headline + 1 teaser)", "Ask MIC ledger assistant"},
 			"paystack_url": "",
 			"global_url":   "",
 		},
@@ -161,7 +165,7 @@ func (s *Server) handleGetBillingPlan(w http.ResponseWriter, r *http.Request) {
 			"price_ngn":    "₦15,000/mo",
 			"description":  "For solo founders and developers running multiple sites & cloud providers.",
 			"limits":       limitsForPlan("pro"),
-			"features":     []string{"Unlimited sites & tag rules", "Unlimited cloud & cPanel connections", "90-day rising/dropping trend graphs", "250,000 monthly visitors (pulse.js)", "Custom bank / virtual-card FX rates", "Proactive email & Slack spike alerts", "AI / LLM cost connectors"},
+			"features":     []string{"Unlimited sites & tag rules", "Unlimited cloud & cPanel connections", "90-day rising/dropping trend graphs", "250,000 monthly visitors (pulse.js)", "Full Unused / Unneeded Cost Detector (all leaks & teardown steps)", "Custom bank / virtual-card FX rates", "Proactive email & Slack spike alerts"},
 			"paystack_url": strings.TrimSpace(os.Getenv("PAYSTACK_PRO_URL")),
 			"global_url":   strings.TrimSpace(os.Getenv("LEMONSQUEEZY_PRO_URL")),
 		},

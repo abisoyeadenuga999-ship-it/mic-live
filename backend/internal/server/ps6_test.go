@@ -339,3 +339,81 @@ func TestFreemiumPlanLimitsAndSignedPaymentWebhooks(t *testing.T) {
 		t.Fatalf("USD $29.00 cents fallback got %q, want agency", got)
 	}
 }
+
+func TestWasteDetectorAndFreeTeaserPaywall(t *testing.T) {
+	lines := []wasteServiceLine{
+		{
+			SiteID:         "",
+			SiteName:       "Unallocated",
+			Provider:       "aws",
+			Service:        "Amazon VPC NAT Gateway",
+			MTDCostUSD:     ratFromStr("16.00"),
+			ActiveDays:     15,
+			MinDailyUSD:    ratFromStr("1.06"),
+			MaxDailyUSD:    ratFromStr("1.08"),
+			MonthlyVisitor: 0,
+		},
+		{
+			SiteID:         "site-1",
+			SiteName:       "Old Staging",
+			Provider:       "aws",
+			Service:        "Amazon EC2",
+			MTDCostUSD:     ratFromStr("12.00"),
+			ActiveDays:     15,
+			MinDailyUSD:    ratFromStr("0.80"),
+			MaxDailyUSD:    ratFromStr("0.82"),
+			MonthlyVisitor: 0,
+			UsageEvents:    0,
+		},
+		{
+			SiteID:         "site-2",
+			SiteName:       "Main App",
+			Provider:       "aws",
+			Service:        "Amazon CloudFront",
+			MTDCostUSD:     ratFromStr("8.00"),
+			ActiveDays:     15,
+			MonthlyVisitor: 500,
+			BandwidthGB:    ratFromStr("10.00"),
+		},
+		{
+			SiteID:         "site-2",
+			SiteName:       "Main App",
+			Provider:       "cloudflare",
+			Service:        "Cloudflare Pro",
+			MTDCostUSD:     ratFromStr("10.00"),
+			ActiveDays:     15,
+			MonthlyVisitor: 500,
+		},
+	}
+
+	findings, totalMonthly, totalAnnual := evaluateWasteFindings(lines, 15, 30)
+	if len(findings) < 3 {
+		t.Fatalf("expected at least 3 waste findings (idle NAT, flatline EC2, duplicate CDN/host), got %d", len(findings))
+	}
+	if totalMonthly.Sign() <= 0 || totalAnnual.Cmp(new(big.Rat).Mul(totalMonthly, big.NewRat(12, 1))) != 0 {
+		t.Fatalf("unexpected waste totals: monthly=%s annual=%s", totalMonthly.FloatString(2), totalAnnual.FloatString(2))
+	}
+
+	// Free plan teaser: top 1 unlocked, remaining strictly redacted in LockedPreviews
+	freeRep := applyWastePaywall("2026-12", 15, 30, findings, totalMonthly, totalAnnual, false)
+	if freeRep.Unlocked || len(freeRep.Findings) != 1 || freeRep.LockedCount != len(findings)-1 || len(freeRep.LockedPreviews) != len(findings)-1 {
+		t.Fatalf("unexpected free teaser paywall: unlocked=%v findings=%d locked=%d previews=%d", freeRep.Unlocked, len(freeRep.Findings), freeRep.LockedCount, len(freeRep.LockedPreviews))
+	}
+
+	// Pro/Agency unlocked: all findings returned, 0 locked
+	proRep := applyWastePaywall("2026-12", 15, 30, findings, totalMonthly, totalAnnual, true)
+	if !proRep.Unlocked || len(proRep.Findings) != len(findings) || proRep.LockedCount != 0 || len(proRep.LockedPreviews) != 0 {
+		t.Fatalf("unexpected pro unlocked report: unlocked=%v findings=%d locked=%d", proRep.Unlocked, len(proRep.Findings), proRep.LockedCount)
+	}
+
+	// Ask MIC waste intent respects teaser paywall
+	snap := assistantSnapshot{
+		Period:           "2026-12",
+		ProjectedMonthly: ratFromStr("92.00"),
+		Waste:            freeRep,
+	}
+	reply := answerAssistantQuestion("What am I paying for that I don't need?", snap)
+	if !strings.Contains(reply.Answer, "locked on the Free plan") {
+		t.Fatalf("expected Ask MIC waste reply to mention locked Free teaser count, got: %q", reply.Answer)
+	}
+}
