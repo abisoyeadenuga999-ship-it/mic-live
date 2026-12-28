@@ -900,13 +900,31 @@ select {
 }
 
 .sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  height: 100dvh;
+  align-self: start;
+  overflow: visible;
+  z-index: 40;
   background: var(--sheet);
   border-right: 1px solid var(--line);
   padding: 18px 14px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 24px;
+  gap: 16px;
+}
+
+.sidebar > div:first-child {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.sidebar > .dd-wrap {
+  flex-shrink: 0;
 }
 
 .acct-trigger {
@@ -992,8 +1010,12 @@ select {
 
 .nav-list {
   display: grid;
+  align-content: start;
   gap: 3px;
   margin-top: 20px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .nav-item {
