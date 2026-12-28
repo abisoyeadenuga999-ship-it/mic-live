@@ -377,6 +377,7 @@ export function CrossCheckScreen({ sites, onRefreshWorkspace }) {
                     >
                       <option value="aws">AWS</option>
                       <option value="cpanel">cPanel Shared Hosting</option>
+                      <option value="custom">Custom Domain / Any Host</option>
                       <option value="*">Any provider (*)</option>
                       <option value="gcp">GCP</option>
                       <option value="azure">Azure</option>

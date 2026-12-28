@@ -476,7 +476,7 @@ export default function App() {
               onKeyIssued={setLastRawKey}
             />
           ) : path === '/app/integrations' ? (
-            <IntegrationsScreen integrations={integrations} onRefresh={refreshWorkspace} />
+            <IntegrationsScreen integrations={integrations} onRefresh={refreshWorkspace} navigate={navigate} />
           ) : path === '/app/billing' ? (
             <BillingScreen user={user} navigate={navigate} />
           ) : path === '/app/admin' ? (

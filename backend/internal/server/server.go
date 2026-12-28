@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -1543,9 +1544,9 @@ func (s *Server) handleCreateIntegration(w http.ResponseWriter, r *http.Request)
 	userID := currentUserID(r)
 	provider := strings.ToLower(strings.TrimSpace(r.PathValue("provider")))
 	switch provider {
-	case "aws", "cpanel", "gcp", "azure", "cloudflare", "vercel":
+	case "aws", "cpanel", "gcp", "azure", "cloudflare", "vercel", "custom":
 	default:
-		writeError(w, http.StatusBadRequest, "Provider must be aws, cpanel, gcp, azure, cloudflare, or vercel")
+		writeError(w, http.StatusBadRequest, "Provider must be aws, cpanel, gcp, azure, cloudflare, vercel, or custom")
 		return
 	}
 
@@ -1614,8 +1615,49 @@ func (s *Server) handleCreateIntegration(w http.ResponseWriter, r *http.Request)
 		pCfg.CPanelUsername = strings.TrimSpace(pCfg.CPanelUsername)
 		pCfg.MonthlyPlanUSD = strings.TrimSpace(pCfg.MonthlyPlanUSD)
 		pCfg.SiteTagValue = strings.TrimSpace(pCfg.SiteTagValue)
+		pCfg.DomainName = strings.TrimSpace(pCfg.DomainName)
+		pCfg.HostName = strings.TrimSpace(pCfg.HostName)
+		pCfg.AnnualDomainUSD = strings.TrimSpace(pCfg.AnnualDomainUSD)
 
 		switch provider {
+		case "custom":
+			cleanDomain, domErr := providers.NormalizeCustomDomain(pCfg.DomainName)
+			if domErr != nil {
+				writeError(w, http.StatusBadRequest, domErr.Error())
+				return
+			}
+			pCfg.DomainName = cleanDomain
+			if pCfg.HostName == "" {
+				pCfg.HostName = "Custom Host"
+			}
+			if len([]rune(pCfg.HostName)) > 80 {
+				pCfg.HostName = string([]rune(pCfg.HostName)[:80])
+			}
+			hasValidPlan := false
+			if pCfg.MonthlyPlanUSD != "" {
+				r, ok := new(big.Rat).SetString(pCfg.MonthlyPlanUSD)
+				if !ok || r.Sign() < 0 {
+					writeError(w, http.StatusBadRequest, "Monthly hosting cost must be a valid non-negative USD number")
+					return
+				}
+				if r.Sign() > 0 {
+					hasValidPlan = true
+				}
+			}
+			if pCfg.AnnualDomainUSD != "" {
+				r, ok := new(big.Rat).SetString(pCfg.AnnualDomainUSD)
+				if !ok || r.Sign() < 0 {
+					writeError(w, http.StatusBadRequest, "Annual domain renewal must be a valid non-negative USD number")
+					return
+				}
+				if r.Sign() > 0 {
+					hasValidPlan = true
+				}
+			}
+			if !hasValidPlan {
+				pCfg.MonthlyPlanUSD = "0"
+			}
+			defaultAuth = "manual"
 		case "cpanel":
 			if pCfg.CPanelHost == "" || pCfg.CPanelUsername == "" {
 				writeError(w, http.StatusBadRequest, "cPanel requires cpanel_host and cpanel_username")
@@ -1665,8 +1707,8 @@ func (s *Server) handleCreateIntegration(w http.ResponseWriter, r *http.Request)
 	if authType == "" {
 		authType = defaultAuth
 	}
-	if authType != "iam_role" && authType != "export" && authType != "token" && authType != "oauth" {
-		writeError(w, http.StatusBadRequest, "auth_type must be iam_role, export, token, or oauth")
+	if authType != "iam_role" && authType != "export" && authType != "token" && authType != "oauth" && authType != "manual" {
+		writeError(w, http.StatusBadRequest, "auth_type must be iam_role, export, token, oauth, or manual")
 		return
 	}
 	interval := req.SyncIntervalHours
@@ -1700,6 +1742,10 @@ func (s *Server) handleCreateIntegration(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to save integration")
 		return
+	}
+
+	if provider == "custom" {
+		_, _ = providers.SyncIntegration(r.Context(), s.db, id, userID)
 	}
 
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -2151,6 +2197,8 @@ func friendlyProviderSyncError(provider string) string {
 		return "GCP sync could not query BigQuery billing export. Check your Project ID, dataset/table names, and GCP_ACCESS_TOKEN."
 	case "azure":
 		return "Azure sync could not query Cost Management. Check Subscription ID, Tenant ID, Client ID, and AZURE_CLIENT_SECRET."
+	case "custom":
+		return "Custom domain cost pro-ration could not complete. Check your monthly hosting or annual domain renewal amounts and try again."
 	default:
 		return "Cloud sync could not verify provider billing access. Check your read-only credentials and try again."
 	}

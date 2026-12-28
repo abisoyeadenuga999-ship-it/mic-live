@@ -22,6 +22,7 @@ var allowedCrossCheckProviders = map[string]bool{
 	"azure":      true,
 	"cloudflare": true,
 	"vercel":     true,
+	"custom":     true,
 }
 
 func parseMonthPeriod(raw string, nowUTC time.Time) (time.Time, time.Time, bool) {

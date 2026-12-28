@@ -294,6 +294,7 @@ DECLARE
     r record;
     prov_ok int;
     ev_ok int;
+    auth_ok int;
 BEGIN
     SELECT COUNT(DISTINCT conrelid)
     INTO prov_ok
@@ -307,7 +308,7 @@ BEGIN
           'budget_alerts'::regclass
       )
       AND pg_get_constraintdef(oid) LIKE '%provider%'
-      AND pg_get_constraintdef(oid) LIKE '%openai%';
+      AND pg_get_constraintdef(oid) LIKE '%custom%';
 
     IF prov_ok < 5 THEN
         FOR r IN
@@ -327,15 +328,38 @@ BEGIN
         END LOOP;
 
         ALTER TABLE integrations ADD CONSTRAINT integrations_provider_check
-            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'openai', 'gemini', 'anthropic'));
+            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'custom', 'openai', 'gemini', 'anthropic'));
         ALTER TABLE cloud_costs ADD CONSTRAINT cloud_costs_provider_check
-            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'openai', 'gemini', 'anthropic'));
+            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'custom', 'openai', 'gemini', 'anthropic'));
         ALTER TABLE crosscheck_rules ADD CONSTRAINT crosscheck_rules_provider_check
-            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'openai', 'gemini', 'anthropic', '*'));
+            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'custom', 'openai', 'gemini', 'anthropic', '*'));
         ALTER TABLE webhook_endpoints ADD CONSTRAINT webhook_endpoints_provider_check
-            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'openai', 'gemini', 'anthropic', '*'));
+            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'custom', 'openai', 'gemini', 'anthropic', '*'));
         ALTER TABLE budget_alerts ADD CONSTRAINT budget_alerts_provider_check
-            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'openai', 'gemini', 'anthropic'));
+            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'custom', 'openai', 'gemini', 'anthropic'));
+    END IF;
+
+    SELECT COUNT(*)
+    INTO auth_ok
+    FROM pg_constraint
+    WHERE contype = 'c'
+      AND conrelid = 'integrations'::regclass
+      AND pg_get_constraintdef(oid) LIKE '%auth_type%'
+      AND pg_get_constraintdef(oid) LIKE '%manual%';
+
+    IF auth_ok < 1 THEN
+        FOR r IN
+            SELECT conname
+            FROM pg_constraint
+            WHERE contype = 'c'
+              AND conrelid = 'integrations'::regclass
+              AND pg_get_constraintdef(oid) LIKE '%auth_type%'
+        LOOP
+            EXECUTE format('ALTER TABLE integrations DROP CONSTRAINT IF EXISTS %I', r.conname);
+        END LOOP;
+
+        ALTER TABLE integrations ADD CONSTRAINT integrations_auth_type_check
+            CHECK (auth_type IN ('iam_role', 'export', 'token', 'oauth', 'manual'));
     END IF;
 
     SELECT COUNT(*)

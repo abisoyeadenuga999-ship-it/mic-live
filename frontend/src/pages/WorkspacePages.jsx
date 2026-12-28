@@ -592,6 +592,29 @@ export function SitesScreen({ costs, onRefresh }) {
 }
 
 const PROVIDER_META = {
+  custom: {
+    label: 'Any Domain',
+    auth_type: 'manual',
+    secret_ref: '',
+    defaultInterval: 24,
+    grantNote:
+      'Have your own domain on Hostinger, Namecheap, GoDaddy, Render, DigitalOcean, Railway, Hetzner, Netlify, Shopify, WordPress, or a custom VPS? Track its hosting + annual domain renewal right here with zero DNS changes and zero .env tokens.',
+    steps: [
+      'Register your website under Sites & Tags (e.g. Name: MyShop, Tag: Site=myshop) so MIC maps costs and traffic to it.',
+      'Enter your Domain Name, Host/Registrar name, Monthly Hosting Cost, and optional Annual Domain Renewal below — MIC pro-rates both daily into your ledger automatically.',
+      'To track live visitors and Cost per Visitor on your domain, open Live Visitors and paste your 1-line pulse.js script inside <head> (works on WordPress, HTML, React, Next.js, Shopify, Webflow, or cPanel).',
+      'Optional: Generate a Site API Key under Site API Keys if you also want to stream backend API calls or bandwidth events.'
+    ],
+    envExample: '',
+    demoConfig: {
+      domain_name: 'myshop.example.com',
+      host_name: 'Hostinger / DigitalOcean',
+      monthly_plan_usd: '12.00',
+      annual_domain_usd: '14.00',
+      site_tag_value: 'marketing',
+      tag_key: 'Site'
+    }
+  },
   aws: {
     label: 'AWS',
     auth_type: 'iam_role',
@@ -713,6 +736,12 @@ const PROVIDER_META = {
 function integrationSubtitle(intg) {
   const c = intg.config || {};
   switch (intg.provider) {
+    case 'custom': {
+      const bits = [];
+      if (c.monthly_plan_usd && Number(c.monthly_plan_usd) > 0) bits.push(`$${c.monthly_plan_usd}/mo`);
+      if (c.annual_domain_usd && Number(c.annual_domain_usd) > 0) bits.push(`$${c.annual_domain_usd}/yr domain`);
+      return `${c.domain_name || 'Custom domain'} · ${c.host_name || 'Custom Host'}${bits.length ? ` (${bits.join(' + ')})` : ''}`;
+    }
     case 'aws':
       return c.role_arn || 'AWS IAM Role';
     case 'gcp':
@@ -730,9 +759,12 @@ function integrationSubtitle(intg) {
   }
 }
 
-export function IntegrationsScreen({ integrations, onRefresh }) {
-  const [provider, setProvider] = useState('aws');
+export function IntegrationsScreen({ integrations, onRefresh, navigate }) {
+  const [provider, setProvider] = useState('custom');
   const [form, setForm] = useState({
+    domain_name: '',
+    host_name: '',
+    annual_domain_usd: '',
     role_arn: '',
     external_id: '',
     project_id: '',
@@ -749,7 +781,7 @@ export function IntegrationsScreen({ integrations, onRefresh }) {
     site_tag_value: '',
     tag_key: 'Site',
     fx_rate_usd: '1',
-    sync_interval_hours: 12
+    sync_interval_hours: 24
   });
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -784,7 +816,17 @@ export function IntegrationsScreen({ integrations, onRefresh }) {
     setBusy('connect');
     try {
       let config = { tag_key: form.tag_key, fx_rate_usd: form.fx_rate_usd };
-      if (provider === 'aws') {
+      if (provider === 'custom') {
+        config = {
+          domain_name: form.domain_name,
+          host_name: form.host_name,
+          monthly_plan_usd: form.monthly_plan_usd,
+          annual_domain_usd: form.annual_domain_usd,
+          site_tag_value: form.site_tag_value,
+          tag_key: form.tag_key,
+          fx_rate_usd: form.fx_rate_usd
+        };
+      } else if (provider === 'aws') {
         config = { role_arn: form.role_arn, external_id: form.external_id, tag_key: form.tag_key, fx_rate_usd: form.fx_rate_usd };
       } else if (provider === 'gcp') {
         config = { project_id: form.project_id, bigquery_dataset: form.bigquery_dataset, billing_table: form.billing_table, tag_key: form.tag_key, fx_rate_usd: form.fx_rate_usd };
@@ -812,6 +854,9 @@ export function IntegrationsScreen({ integrations, onRefresh }) {
         config
       });
       setForm({
+        domain_name: '',
+        host_name: '',
+        annual_domain_usd: '',
         role_arn: '',
         external_id: '',
         project_id: '',
@@ -830,7 +875,11 @@ export function IntegrationsScreen({ integrations, onRefresh }) {
         fx_rate_usd: '1',
         sync_interval_hours: meta.defaultInterval
       });
-      setMessage(`${meta.label} read-only billing connection saved.`);
+      setMessage(
+        provider === 'custom'
+          ? 'Custom domain & hosting plan saved and pro-rated into your Daily Ledger.'
+          : `${meta.label} read-only billing connection saved.`
+      );
       await onRefresh();
     } catch (err) {
       setError(err.message);
@@ -875,9 +924,9 @@ export function IntegrationsScreen({ integrations, onRefresh }) {
     <div>
       <div className="page-hdr">
         <div>
-          <h1 className="page-title">Cloud &amp; Hosting Connections</h1>
+          <h1 className="page-title">Cloud, Domain &amp; Hosting Connections</h1>
           <div className="page-sub">
-            Connect AWS, cPanel Shared Hosting, Vercel, Cloudflare, GCP, or Azure with step-by-step read-only instructions (Rule 7).
+            Works with <strong>any custom domain or hosting provider</strong> (Hostinger, Namecheap, DigitalOcean, Render, Railway, WordPress, VPS) plus direct read-only billing APIs for AWS, cPanel, Vercel, Cloudflare, GCP, and Azure.
           </div>
         </div>
         <button
@@ -897,6 +946,7 @@ export function IntegrationsScreen({ integrations, onRefresh }) {
           value={provider}
           onChange={handleProviderSwitch}
           options={[
+            { value: 'custom', label: 'Any Domain' },
             { value: 'aws', label: 'AWS' },
             { value: 'cpanel', label: 'cPanel' },
             { value: 'vercel', label: 'Vercel' },
@@ -910,8 +960,14 @@ export function IntegrationsScreen({ integrations, onRefresh }) {
       {showPolicyHelp && (
         <div className="sheet" style={{ marginBottom: 20 }}>
           <div className="sheet-head">
-            <h2 className="sheet-title">How to Link {meta.label} to MIC</h2>
-            <span className="tag mono">{meta.secret_ref}</span>
+            <h2 className="sheet-title">
+              {provider === 'custom'
+                ? 'How to Link Any Custom Domain or Hosting Provider to MIC'
+                : `How to Link ${meta.label} to MIC`}
+            </h2>
+            <span className={`tag ${provider === 'custom' ? 'tag-ok' : 'mono'}`}>
+              {provider === 'custom' ? 'Zero DNS changes · No .env needed' : meta.secret_ref}
+            </span>
           </div>
           <div className="sheet-body">
             <p style={{ marginTop: 0, marginBottom: 10, color: 'var(--ink-2)', fontSize: 13 }}>{meta.grantNote}</p>
@@ -920,6 +976,19 @@ export function IntegrationsScreen({ integrations, onRefresh }) {
                 <li key={idx}>{st}</li>
               ))}
             </ol>
+            {provider === 'custom' && navigate && (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 6 }}>
+                <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/app/sites')}>
+                  1. Register Site &rarr;
+                </button>
+                <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/app/visitors')}>
+                  2. Copy 1-Line pulse.js Tag &rarr;
+                </button>
+                <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/app/keys')}>
+                  3. Optional Site API Key &rarr;
+                </button>
+              </div>
+            )}
             {meta.envExample && (
               <pre className="code-block code-block-env" style={{ marginBottom: provider === 'aws' ? 10 : 0 }}>
                 {`# MIC .env (never stored in DB):\n${meta.envExample}`}
@@ -952,6 +1021,70 @@ export function IntegrationsScreen({ integrations, onRefresh }) {
           </div>
           <div className="sheet-body">
             <form onSubmit={handleConnect}>
+              {provider === 'custom' && (
+                <>
+                  <div className="form-grid-2">
+                    <div className="field">
+                      <label htmlFor="cu-dom">Your Domain Name</label>
+                      <input
+                        id="cu-dom"
+                        className="input mono"
+                        required
+                        placeholder="e.g. mybusiness.com"
+                        value={form.domain_name}
+                        onChange={(e) => setForm({ ...form, domain_name: e.target.value })}
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="cu-host">Hosting Provider / Registrar</label>
+                      <input
+                        id="cu-host"
+                        className="input"
+                        required
+                        placeholder="e.g. Hostinger, DigitalOcean, Render, WordPress"
+                        value={form.host_name}
+                        onChange={(e) => setForm({ ...form, host_name: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                  <div className="form-grid-2">
+                    <div className="field">
+                      <label htmlFor="cu-monthly">Monthly Hosting Cost (USD)</label>
+                      <input
+                        id="cu-monthly"
+                        className="input mono"
+                        placeholder="e.g. 12.00 (or 0 if free tier)"
+                        value={form.monthly_plan_usd}
+                        onChange={(e) => setForm({ ...form, monthly_plan_usd: e.target.value })}
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="cu-annual">Annual Domain Renewal (USD, optional)</label>
+                      <input
+                        id="cu-annual"
+                        className="input mono"
+                        placeholder="e.g. 14.00/yr"
+                        value={form.annual_domain_usd}
+                        onChange={(e) => setForm({ ...form, annual_domain_usd: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cu-tagval">Target Site Tag Value (optional)</label>
+                    <input
+                      id="cu-tagval"
+                      className="input mono"
+                      placeholder="Leave blank to split across all sites, or enter e.g. myshop"
+                      value={form.site_tag_value}
+                      onChange={(e) => setForm({ ...form, site_tag_value: e.target.value })}
+                    />
+                    <div className="field-hint">
+                      MIC automatically pro-rates your monthly hosting + annual domain renewal into daily ledger entries and benchmarks them against Cloudflare, VPS, cPanel, Vercel, and AWS under Savings Tips.
+                    </div>
+                  </div>
+                </>
+              )}
+
               {provider === 'aws' && (
                 <>
                   <div className="field">
@@ -1175,7 +1308,9 @@ export function IntegrationsScreen({ integrations, onRefresh }) {
                 </div>
               </div>
               <div className="field-hint" style={{ marginBottom: 12 }}>
-                Secret reference stored in DB: <span className="mono">{meta.secret_ref}</span> (Rule 7: raw tokens live only in <span className="mono">.env</span>).
+                {provider === 'custom'
+                  ? 'No API token, DNS edit, or domain transfer required — saves and syncs directly into your Daily Ledger.'
+                  : <>Secret reference stored in DB: <span className="mono">{meta.secret_ref}</span> (Rule 7: raw tokens live only in <span className="mono">.env</span>).</>}
               </div>
               <button type="submit" className="btn" disabled={busy === 'connect'}>
                 {busy === 'connect' ? 'Connecting...' : `Save ${meta.label} Connection`}

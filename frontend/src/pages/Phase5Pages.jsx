@@ -20,6 +20,7 @@ const PROVIDER_LABELS = {
   azure: 'Azure',
   cloudflare: 'Cloudflare',
   vercel: 'Vercel',
+  custom: 'Any Domain',
   '*': 'Any Provider'
 };
 
@@ -497,6 +498,7 @@ export function RankingAndAlertsScreen({ sites, onRefreshWorkspace }) {
                         <option value="cloudflare">Cloudflare Notifications</option>
                         <option value="vercel">Vercel Spend Alerts</option>
                         <option value="cpanel">cPanel Disk / Quota Alerts</option>
+                        <option value="custom">Custom Domain / Host</option>
                         <option value="*">Any Provider (*)</option>
                       </select>
                     </div>
@@ -592,6 +594,7 @@ export function RankingAndAlertsScreen({ sites, onRefreshWorkspace }) {
                         <option value="cloudflare">Cloudflare</option>
                         <option value="vercel">Vercel</option>
                         <option value="cpanel">cPanel</option>
+                        <option value="custom">Custom Domain / Host</option>
                       </select>
                     </div>
                     <div className="field">

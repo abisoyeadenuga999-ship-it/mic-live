@@ -138,3 +138,38 @@ func TestGCPTagKeyRegexBlocksBackslashSQLi(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomDomainNormalizationAndExactProRation(t *testing.T) {
+	dom, err := NormalizeCustomDomain(" https://MyShop.Example.COM/pricing?ref=1 ")
+	if err != nil || dom != "myshop.example.com" {
+		t.Fatalf("NormalizeCustomDomain got (%q, %v), want (myshop.example.com, nil)", dom, err)
+	}
+	if _, err := NormalizeCustomDomain("not a domain"); err == nil {
+		t.Fatalf("expected invalid domain to fail")
+	}
+
+	// $10.00/mo hosting + $12.00/yr domain renewal ($1.00/mo) across 31 days must sum to EXACTLY $11.00000000
+	monthStart := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	nowUTC := time.Date(2026, 12, 31, 23, 0, 0, 0, time.UTC)
+	lines, _ := buildCustomDomainCostLines(ProviderConfig{
+		DomainName:      "myshop.com",
+		HostName:        "Hostinger",
+		MonthlyPlanUSD:  "10.00",
+		AnnualDomainUSD: "12.00",
+		SiteTagValue:    "myshop",
+	}, "Site", nil, monthStart, nowUTC)
+	if len(lines) != 62 {
+		t.Fatalf("expected 62 daily lines (31 host + 31 domain), got %d", len(lines))
+	}
+	total := new(big.Rat)
+	for _, ln := range lines {
+		r, ok := new(big.Rat).SetString(ln.Amount)
+		if !ok {
+			t.Fatalf("invalid amount %q", ln.Amount)
+		}
+		total.Add(total, r)
+	}
+	if got := total.FloatString(8); got != "11.00000000" {
+		t.Fatalf("custom domain exact monthly sum = %s, want 11.00000000", got)
+	}
+}

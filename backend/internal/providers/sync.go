@@ -52,6 +52,11 @@ type ProviderConfig struct {
 	CPanelUsername string `json:"cpanel_username,omitempty"`
 	MonthlyPlanUSD string `json:"monthly_plan_usd,omitempty"`
 	SiteTagValue   string `json:"site_tag_value,omitempty"`
+
+	// Custom Domain / Any Hosting Provider (Render, DigitalOcean, Hostinger, Namecheap, Railway, Netlify, WordPress, VPS, etc.)
+	DomainName      string `json:"domain_name,omitempty"`
+	HostName        string `json:"host_name,omitempty"`
+	AnnualDomainUSD string `json:"annual_domain_usd,omitempty"`
 }
 
 type SyncResult struct {
@@ -290,7 +295,7 @@ func SyncIntegration(ctx context.Context, db *sql.DB, integrationID, userID stri
 	// TB-3: During the first 4 days of a new UTC month, also re-sync the previous UTC month
 	// so lagging 12-48h provider charges (e.g. Vercel 26h lag, GCP/Azure exports) are never dropped.
 	syncStart := monthStart
-	if nowUTC.Day() <= 4 && provider != "cpanel" {
+	if nowUTC.Day() <= 4 && provider != "cpanel" && provider != "custom" {
 		syncStart = monthStart.AddDate(0, -1, 0)
 	}
 	endExclusive := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
@@ -307,6 +312,8 @@ func SyncIntegration(ctx context.Context, db *sql.DB, integrationID, userID stri
 		}
 	} else {
 		switch provider {
+		case "custom":
+			lines, latestEnd = buildCustomDomainCostLines(cfg, tagKey, sites, monthStart, nowUTC)
 		case "cpanel":
 			lines, latestEnd, err = fetchCPanelCostsAndSpace(ctx, db, userID, cfg, secretRef, tagKey, sites, monthStart, endExclusive, nowUTC)
 		case "gcp":
@@ -1192,6 +1199,129 @@ func buildCPanelPlanCostLines(cfg ProviderConfig, tagKey string, sites []siteTag
 			}
 		}
 	}
+	return lines, latest
+}
+
+// NormalizeCustomDomain cleans a user-entered domain (strips scheme, path, query, and whitespace).
+func NormalizeCustomDomain(raw string) (string, error) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.Trim(s, ". ")
+	if s == "" || !strings.Contains(s, ".") || len(s) > 253 {
+		return "", fmt.Errorf("enter a valid domain name (e.g. mybusiness.com)")
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') {
+			return "", fmt.Errorf("domain name contains invalid characters")
+		}
+	}
+	return s, nil
+}
+
+// buildCustomDomainCostLines pro-rates fixed monthly hosting + annual domain renewal (divided by 12)
+// into exact numeric(20,8) daily ledger rows for any custom domain & hosting provider (no API secret required).
+func buildCustomDomainCostLines(cfg ProviderConfig, tagKey string, sites []siteTag, monthStart, nowUTC time.Time) ([]rawCostLine, time.Time) {
+	if tagKey == "" {
+		tagKey = "Site"
+	}
+	nextMonth := monthStart.AddDate(0, 1, 0)
+	daysInMonth := int(nextMonth.Sub(monthStart).Hours() / 24)
+	if daysInMonth < 28 {
+		daysInMonth = 30
+	}
+	daysElapsed := nowUTC.Day()
+	if daysElapsed < 1 {
+		daysElapsed = 1
+	}
+	if daysElapsed > daysInMonth {
+		daysElapsed = daysInMonth
+	}
+
+	scale := new(big.Int).Exp(big.NewInt(10), big.NewInt(8), nil)
+	formatScaled := func(units *big.Int) string {
+		return new(big.Rat).SetFrac(units, scale).FloatString(8)
+	}
+
+	targetTagVal := strings.TrimSpace(cfg.SiteTagValue)
+	hostLabel := strings.TrimSpace(cfg.HostName)
+	if hostLabel == "" {
+		hostLabel = "Custom Host"
+	}
+	domainLabel := strings.TrimSpace(cfg.DomainName)
+	if domainLabel == "" {
+		domainLabel = "Custom Domain"
+	}
+
+	var lines []rawCostLine
+	latest := nowUTC
+
+	emitMonthlySlice := func(monthlyRat *big.Rat, serviceName, keyPrefix string) {
+		if monthlyRat == nil || monthlyRat.Sign() <= 0 {
+			return
+		}
+		monthlyScaled := new(big.Rat).Mul(monthlyRat, new(big.Rat).SetInt(scale))
+		monthlyUnits := new(big.Int).Quo(monthlyScaled.Num(), monthlyScaled.Denom())
+		dailyBase := new(big.Int).Quo(monthlyUnits, big.NewInt(int64(daysInMonth)))
+		dailyRem := new(big.Int).Rem(monthlyUnits, big.NewInt(int64(daysInMonth)))
+
+		for d := 0; d < daysElapsed; d++ {
+			dayStart := monthStart.AddDate(0, 0, d)
+			dayEnd := dayStart.AddDate(0, 0, 1)
+			latest = dayEnd
+
+			dayUnits := new(big.Int).Set(dailyBase)
+			if d == daysInMonth-1 {
+				dayUnits.Add(dayUnits, dailyRem)
+			}
+
+			if targetTagVal != "" || len(sites) == 0 {
+				lines = append(lines, rawCostLine{
+					Service:    serviceName,
+					TagKey:     tagKey,
+					TagValue:   targetTagVal,
+					Amount:     formatScaled(dayUnits),
+					Currency:   "USD",
+					UsageStart: dayStart,
+					UsageEnd:   dayEnd,
+					LineKey:    fmt.Sprintf("custom:%s:%s:%s:%s=%s", keyPrefix, dayStart.Format("2006-01-02"), dayEnd.Format("2006-01-02"), tagKey, targetTagVal),
+				})
+			} else {
+				nSites := big.NewInt(int64(len(sites)))
+				perSite := new(big.Int).Quo(dayUnits, nSites)
+				siteRem := new(big.Int).Rem(dayUnits, nSites)
+				for idx, s := range sites {
+					shareUnits := new(big.Int).Set(perSite)
+					if idx == len(sites)-1 {
+						shareUnits.Add(shareUnits, siteRem)
+					}
+					lines = append(lines, rawCostLine{
+						Service:    serviceName,
+						TagKey:     s.TagKey,
+						TagValue:   s.TagValue,
+						Amount:     formatScaled(shareUnits),
+						Currency:   "USD",
+						UsageStart: dayStart,
+						UsageEnd:   dayEnd,
+						LineKey:    fmt.Sprintf("custom:%s:%s:%s:%s=%s", keyPrefix, dayStart.Format("2006-01-02"), dayEnd.Format("2006-01-02"), s.TagKey, s.TagValue),
+					})
+				}
+			}
+		}
+	}
+
+	if mRat, ok := new(big.Rat).SetString(strings.TrimSpace(cfg.MonthlyPlanUSD)); ok && mRat.Sign() > 0 {
+		emitMonthlySlice(mRat, fmt.Sprintf("Hosting Plan (%s)", hostLabel), "host")
+	}
+	if aRat, ok := new(big.Rat).SetString(strings.TrimSpace(cfg.AnnualDomainUSD)); ok && aRat.Sign() > 0 {
+		monthlyDomain := new(big.Rat).Quo(aRat, big.NewRat(12, 1))
+		emitMonthlySlice(monthlyDomain, fmt.Sprintf("Domain Renewal (%s)", domainLabel), "domain")
+	}
+
 	return lines, latest
 }
 

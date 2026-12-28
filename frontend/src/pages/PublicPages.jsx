@@ -338,7 +338,7 @@ export function HomePage({ navigate, user }) {
             See what every site and cloud account costs before the monthly invoice lands.
           </h1>
           <p className="hero-lead">
-            MIC connects via a scoped read-only AWS billing role, splits shared cloud spend by site tag, and isolates every untagged resource down to eight decimal places.
+            MIC tracks cloud and hosting spend across <strong>any custom domain or hosting stack</strong> — direct read-only billing APIs for AWS, cPanel, Vercel, Cloudflare, GCP, and Azure, plus zero-setup domain &amp; plan tracking for Hostinger, Namecheap, DigitalOcean, Render, WordPress, and custom VPS.
           </p>
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
             {user ? (
@@ -451,6 +451,16 @@ export function HomePage({ navigate, user }) {
       </section>
 
       <section id="how-it-works" className="arch-rows">
+        <div id="sec-domain" className="arch-row reveal-item">
+          <div>
+            <strong>Works With Any Custom Domain</strong>
+            <div className="field-hint">No DNS changes or transfers</div>
+          </div>
+          <div style={{ color: 'var(--ink-2)' }}>
+            Already have your own domain on Namecheap, GoDaddy, Hostinger, Render, Railway, DigitalOcean, WordPress, Shopify, or a private VPS? Add your domain &amp; hosting plan under <strong>Cloud &amp; Domain Connections</strong> and paste MIC&apos;s 1-line zero-cookie <span className="mono">pulse.js</span> tag to track daily cost, live active visitors, Cost per Visitor, and cheaper platform benchmarks — without moving your domain.
+          </div>
+        </div>
+
         <div id="sec-split" className="arch-row reveal-item">
           <div>
             <strong>Per-Site Cost Split</strong>

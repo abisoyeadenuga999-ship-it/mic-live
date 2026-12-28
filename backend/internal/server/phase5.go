@@ -655,8 +655,8 @@ func (s *Server) handleSendTestAlert(w http.ResponseWriter, r *http.Request) {
 	if prov == "" || prov == "*" {
 		prov = "aws"
 	}
-	if prov != "aws" && prov != "cpanel" && prov != "gcp" && prov != "azure" && prov != "cloudflare" && prov != "vercel" {
-		writeError(w, http.StatusBadRequest, "provider must be aws, cpanel, gcp, azure, cloudflare, or vercel")
+	if prov != "aws" && prov != "cpanel" && prov != "gcp" && prov != "azure" && prov != "cloudflare" && prov != "vercel" && prov != "custom" {
+		writeError(w, http.StatusBadRequest, "provider must be aws, cpanel, gcp, azure, cloudflare, vercel, or custom")
 		return
 	}
 	bName := strings.TrimSpace(req.BudgetName)
@@ -818,8 +818,8 @@ func normalizeProviderAlert(rawBody []byte, endpointProvider string) (normalized
 			prov = "aws"
 		}
 	}
-	if prov != "aws" && prov != "cpanel" && prov != "gcp" && prov != "azure" && prov != "cloudflare" && prov != "vercel" {
-		return normalizedAlert{}, fmt.Errorf("provider must be aws, cpanel, gcp, azure, cloudflare, or vercel")
+	if prov != "aws" && prov != "cpanel" && prov != "gcp" && prov != "azure" && prov != "cloudflare" && prov != "vercel" && prov != "custom" {
+		return normalizedAlert{}, fmt.Errorf("provider must be aws, cpanel, gcp, azure, cloudflare, vercel, or custom")
 	}
 
 	budgetName := firstString(m, "budget_name", "budgetDisplayName", "budgetName", "Subject", "name", "alertName")

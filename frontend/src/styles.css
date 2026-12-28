@@ -1568,11 +1568,12 @@ pre.code-block-env {
 .sliding-tabs {
   position: relative;
   display: inline-grid;
-  grid-template-columns: repeat(var(--tab-count, 3), minmax(112px, 1fr));
+  grid-template-columns: repeat(var(--tab-count, 3), minmax(94px, 1fr));
   padding: 3px;
   border-radius: 6px;
   background: var(--subtle);
   border: 1px solid var(--line);
+  max-width: 100%;
 }
 
 .sliding-tabs-pill {
