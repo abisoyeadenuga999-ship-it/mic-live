@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { api, clearLegacyStoredToken } from './api/client';
 import {
   BrandLogo,
@@ -123,6 +124,15 @@ export default function App() {
   useEffect(() => {
     document.title = PAGE_TITLES[path] || 'MIC | My Incurred Cost';
   }, [path]);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return undefined;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [mobileNavOpen]);
 
   const toggleTheme = () => setTheme((t) => (t === 'carbon' ? 'light' : 'carbon'));
 
@@ -306,49 +316,52 @@ export default function App() {
           </div>
         </div>
 
-        {mobileNavOpen && (
-          <>
-            <div
-              className="mobile-ws-backdrop"
-              aria-hidden="true"
-              onClick={() => setMobileNavOpen(false)}
-            />
-            <div className="mobile-ws-drawer" role="dialog" aria-label="Workspace navigation">
-              <div style={{ display: 'grid', gap: 2 }}>
-                {navItems.map((item) => (
-                  <button
-                    key={item.to}
-                    type="button"
-                    className={`nav-item ${path === item.to ? 'active' : ''}`}
-                    onClick={() => navigate(item.to)}
-                  >
-                    <span>{item.label}</span>
-                    {typeof item.count === 'number' && (
-                      <span className={`tag ${item.alert ? 'tag-err' : ''}`}>{item.count}</span>
-                    )}
-                    {item.badge && (
-                      <span className={`tag ${item.badge !== 'FREE' ? 'tag-ok' : ''}`}>{item.badge}</span>
-                    )}
-                  </button>
-                ))}
-              </div>
-              <div className="dd-divider" style={{ margin: '10px 0' }} />
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                <span className="mono" style={{ fontSize: 12, color: 'var(--ink-3)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  {user.email}
-                </span>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/')}>
-                    Home
-                  </button>
-                  <button type="button" className="btn btn-outline btn-sm" onClick={handleLogout}>
-                    Log Out
-                  </button>
+        {mobileNavOpen &&
+          typeof document !== 'undefined' &&
+          createPortal(
+            <>
+              <div
+                className="mobile-ws-backdrop"
+                aria-hidden="true"
+                onClick={() => setMobileNavOpen(false)}
+              />
+              <div className="mobile-ws-drawer" role="dialog" aria-label="Workspace navigation">
+                <div style={{ display: 'grid', gap: 2 }}>
+                  {navItems.map((item) => (
+                    <button
+                      key={item.to}
+                      type="button"
+                      className={`nav-item ${path === item.to ? 'active' : ''}`}
+                      onClick={() => navigate(item.to)}
+                    >
+                      <span>{item.label}</span>
+                      {typeof item.count === 'number' && (
+                        <span className={`tag ${item.alert ? 'tag-err' : item.live ? 'tag-ok' : ''}`}>{item.count}</span>
+                      )}
+                      {item.badge && (
+                        <span className={`tag ${item.badge !== 'FREE' ? 'tag-ok' : ''}`}>{item.badge}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+                <div className="dd-divider" style={{ margin: '10px 0' }} />
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                  <span className="mono" style={{ fontSize: 12, color: 'var(--ink-3)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {user.email}
+                  </span>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/')}>
+                      Home
+                    </button>
+                    <button type="button" className="btn btn-outline btn-sm" onClick={handleLogout}>
+                      Log Out
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-          </>
-        )}
+            </>,
+            document.body
+          )}
 
         {/* Desktop Left Sidebar with Clean Vercel Account Dropdown */}
         <aside className="sidebar" aria-label="Workspace Navigation">
