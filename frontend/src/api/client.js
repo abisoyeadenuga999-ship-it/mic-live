@@ -206,8 +206,14 @@ export const api = {
   adminSuspendUser: (id) => request(`/api/admin/users/${id}/suspend`, { method: 'POST' }),
   adminUnsuspendUser: (id) => request(`/api/admin/users/${id}/unsuspend`, { method: 'POST' }),
   adminDeleteUser: (id) => request(`/api/admin/users/${id}`, { method: 'DELETE' }),
+  adminSetUserPlan: (id, plan) =>
+    request(`/api/admin/users/${id}/plan`, { method: 'POST', body: JSON.stringify({ plan }) }),
   adminUnlockOTP: (email) =>
     request('/api/admin/otp/unlock', { method: 'POST', body: JSON.stringify({ email }) }),
+
+  // AI-7 & AI-9: Multi-Currency FX Rates & Freemium Billing Plan
+  getCurrencyRates: () => request('/api/currency/rates'),
+  getBillingPlan: () => request('/api/billing/plan'),
 
   // Ps6 #2: Live Active Visitors & Cost-per-Visitor
   getVisitors: (siteId = '') =>

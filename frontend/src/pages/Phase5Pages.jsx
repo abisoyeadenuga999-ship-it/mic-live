@@ -1,14 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { CountUp, ShimmerRows, SlidingTabs, useSentState } from '../components/MicroUI';
-
-const fmtUSD2 = (v) => `$${Number(v || 0).toFixed(2)}`;
-
-function fmtSignedUSD(v) {
-  const n = Number(v || 0);
-  if (Math.abs(n) < 0.00000001) return '$0.00';
-  return `${n > 0 ? '+' : '-'}$${Math.abs(n).toFixed(2)}`;
-}
+import { useCurrency } from '../utils/currency';
 
 function fmtTime(iso) {
   if (!iso) return 'Not yet';
@@ -31,6 +24,7 @@ const PROVIDER_LABELS = {
 };
 
 export function RankingAndAlertsScreen({ sites, onRefreshWorkspace }) {
+  const { fmt, fmtSigned } = useCurrency();
   const [tab, setTab] = useState('ranking');
   const [rankBy, setRankBy] = useState('cost');
   const [ranking, setRanking] = useState(null);
@@ -218,7 +212,7 @@ export function RankingAndAlertsScreen({ sites, onRefreshWorkspace }) {
           </div>
           <div className="cell-sub mono">
             {topItem
-              ? `${fmtUSD2(rankBy === 'billed_usage' ? topItem.billed_usage : rankBy === 'margin' ? topItem.margin : topItem.running_cost)} MTD`
+              ? `${fmt(rankBy === 'billed_usage' ? topItem.billed_usage : rankBy === 'margin' ? topItem.margin : topItem.running_cost, 2)} MTD`
               : 'Sync a cloud provider to rank sites'}
           </div>
         </div>
@@ -335,17 +329,17 @@ export function RankingAndAlertsScreen({ sites, onRefreshWorkspace }) {
                         </div>
                       </td>
                       <td className="num">
-                        <strong>{fmtUSD2(row.running_cost)}</strong>
+                        <strong>{fmt(row.running_cost, 2)}</strong>
                         <span className="mobile-exact-sub">${row.running_cost}</span>
                       </td>
-                      <td className="num">{fmtUSD2(row.billed_usage)}</td>
+                      <td className="num">{fmt(row.billed_usage, 2)}</td>
                       <td className="num" style={{ color: marginVal < 0 ? 'var(--err)' : 'var(--ok)', fontWeight: 600 }}>
-                        {fmtSignedUSD(row.margin)}
+                        {fmtSigned(row.margin, 2)}
                       </td>
                       <td className="num">
                         {row.has_refresh_delta ? (
                           <span style={{ color: dRef > 0 ? 'var(--warn)' : dRef < 0 ? 'var(--ok)' : 'var(--ink-3)', fontWeight: 600 }}>
-                            {fmtSignedUSD(dRef)}
+                            {fmtSigned(dRef, 2)}
                           </span>
                         ) : (
                           <span className="field-hint">—</span>
@@ -355,10 +349,10 @@ export function RankingAndAlertsScreen({ sites, onRefreshWorkspace }) {
                         {row.has_prev_period ? (
                           <div>
                             <span style={{ color: dPrev > 0 ? 'var(--warn)' : 'var(--ok)', fontWeight: 600 }}>
-                              {fmtSignedUSD(dPrev)}
+                              {fmtSigned(dPrev, 2)}
                             </span>
                             <div className="field-hint">
-                              prev {fmtUSD2(row.prev_period_cost)} ({row.delta_prev_period_cost_pct}%)
+                              prev {fmt(row.prev_period_cost, 2)} ({row.delta_prev_period_cost_pct}%)
                             </div>
                           </div>
                         ) : (
@@ -446,7 +440,7 @@ export function RankingAndAlertsScreen({ sites, onRefreshWorkspace }) {
                           <div className="field-hint" style={{ marginTop: 4 }}>{a.message}</div>
                         </td>
                         <td className="num mono">
-                          <strong>{fmtUSD2(a.actual_usd)}</strong> / {fmtUSD2(a.threshold_usd)}
+                          <strong>{fmt(a.actual_usd, 2)}</strong> / {fmt(a.threshold_usd, 2)}
                         </td>
                         <td>
                           <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>

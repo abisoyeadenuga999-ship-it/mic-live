@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import { CountUp, ShimmerRows } from '../components/MicroUI';
-
-const fmtUSD2 = (v) => `$${Number(v || 0).toFixed(2)}`;
+import { useCurrency } from '../utils/currency';
 
 const CATEGORY_LABELS = {
   platform_switch: 'Cheaper Platform',
@@ -79,6 +78,7 @@ function estimatePlatforms(bwGB, storageGB, monthlyRequests) {
 }
 
 export function SavingsScreen({ navigate }) {
+  const { symbol: currSymbol, isNonUSD, convert, fmt } = useCurrency();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -145,17 +145,17 @@ export function SavingsScreen({ navigate }) {
         <div className="summary-cell">
           <div className="cell-label">Projected Monthly Spend</div>
           <div className="cell-figure">
-            <CountUp value={summary.projected_monthly_usd || 0} decimals={2} prefix="$" />
+            <CountUp value={convert(summary.projected_monthly_usd || 0)} decimals={2} prefix={currSymbol} formatCommas={isNonUSD} />
           </div>
           <div className="cell-sub mono">
-            {fmtUSD2(summary.mtd_cloud_cost_usd)} actual MTD so far
+            {fmt(summary.mtd_cloud_cost_usd, 2)} actual MTD so far
           </div>
         </div>
 
         <div className="summary-cell">
           <div className="cell-label">Est. Monthly Savings</div>
           <div className="cell-figure" style={{ color: Number(summary.estimated_monthly_savings || 0) > 0 ? 'var(--ok)' : 'var(--ink)' }}>
-            <CountUp value={summary.estimated_monthly_savings || 0} decimals={2} prefix="$" />
+            <CountUp value={convert(summary.estimated_monthly_savings || 0)} decimals={2} prefix={currSymbol} formatCommas={isNonUSD} />
           </div>
           <div className="cell-sub">
             {summary.recommendation_count || 0} actionable recommendation(s)
@@ -165,7 +165,7 @@ export function SavingsScreen({ navigate }) {
         <div className="summary-cell">
           <div className="cell-label">Est. Annual Savings</div>
           <div className="cell-figure" style={{ color: Number(summary.estimated_annual_savings || 0) > 0 ? 'var(--ok)' : 'var(--ink)' }}>
-            <CountUp value={summary.estimated_annual_savings || 0} decimals={2} prefix="$" />
+            <CountUp value={convert(summary.estimated_annual_savings || 0)} decimals={2} prefix={currSymbol} formatCommas={isNonUSD} />
           </div>
           <div className="cell-sub">12-month projected impact</div>
         </div>
@@ -209,13 +209,13 @@ export function SavingsScreen({ navigate }) {
                   <div className="savings-math-box">
                     <div className="cell-label">Est. Savings</div>
                     <div className="mono" style={{ fontSize: 20, fontWeight: 700, color: 'var(--ok)' }}>
-                      ~{fmtUSD2(rec.monthly_savings_usd)}/mo
+                      ~{fmt(rec.monthly_savings_usd, 2)}/mo
                     </div>
                     <div className="field-hint mono" style={{ marginTop: 2 }}>
-                      {fmtUSD2(rec.current_monthly_usd)} &rarr; {fmtUSD2(rec.estimated_target_usd)}/mo
+                      {fmt(rec.current_monthly_usd, 2)} &rarr; {fmt(rec.estimated_target_usd, 2)}/mo
                     </div>
                     <div className="field-hint mono">
-                      ({fmtUSD2(rec.annual_savings_usd)}/yr)
+                      ({fmt(rec.annual_savings_usd, 2)}/yr)
                     </div>
                   </div>
                 </div>
@@ -334,7 +334,7 @@ export function SavingsScreen({ navigate }) {
                   <td className="hide-mobile" style={{ fontSize: 12.5, color: 'var(--ink-2)' }}>{row.best_for}</td>
                   <td className="num">
                     <strong style={row.cheapest ? { color: 'var(--ok)' } : undefined}>
-                      {fmtUSD2(row.monthly_usd)}/mo
+                      {fmt(row.monthly_usd, 2)}/mo
                     </strong>
                   </td>
                 </tr>

@@ -1,4 +1,5 @@
 import React, { useId, useState } from 'react';
+import { useCurrency } from '../utils/currency';
 
 // Zero-library responsive SVG area/line chart with interactive hover/tap crosshair & tooltip (Ps6 #4)
 export function AreaLineChart({
@@ -209,6 +210,7 @@ export function AreaLineChart({
 }
 
 export function DriverBarList({ drivers = [] }) {
+  const { fmt } = useCurrency();
   if (!drivers || drivers.length === 0) {
     return (
       <div className="sheet-body" style={{ color: 'var(--ink-3)', fontSize: 13 }}>
@@ -233,7 +235,7 @@ export function DriverBarList({ drivers = [] }) {
                 </span>
               </div>
               <div className="mono" style={{ fontSize: 12.5, whiteSpace: 'nowrap' }}>
-                <strong>${val.toFixed(2)}</strong>{' '}
+                <strong>{fmt(val, 2)}</strong>{' '}
                 <span style={{ color: 'var(--ink-3)' }}>({d.share_pct}%)</span>
               </div>
             </div>

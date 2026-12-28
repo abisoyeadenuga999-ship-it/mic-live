@@ -89,6 +89,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		SELECT u.id,
 		       u.email,
 		       u.name,
+		       COALESCE(u.plan, 'free'),
 		       u.created_at,
 		       u.suspended_at,
 		       COALESCE(sc.cnt, 0),
@@ -113,21 +114,24 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 
 	users := make([]map[string]any, 0)
 	for userRows.Next() {
-		var id, email, name, mtdUSD string
+		var id, email, name, plan, mtdUSD string
 		var createdAt time.Time
 		var suspendedAt, lastLoginAt sql.NullTime
 		var siteCnt, intgCnt, sessCnt int
 		if err := userRows.Scan(
-			&id, &email, &name, &createdAt, &suspendedAt,
+			&id, &email, &name, &plan, &createdAt, &suspendedAt,
 			&siteCnt, &intgCnt, &sessCnt, &lastLoginAt, &mtdUSD,
 		); err != nil {
 			writeError(w, http.StatusInternalServerError, "Failed to read user row")
 			return
 		}
+		storedPlan, effPlan, _ := s.resolveEffectivePlan(plan, email)
 		users = append(users, map[string]any{
 			"id":                id,
 			"email":             email,
 			"name":              name,
+			"plan":              storedPlan,
+			"effective_plan":    effPlan,
 			"is_admin":          s.isAdminEmail(email),
 			"suspended":         suspendedAt.Valid,
 			"suspended_at":      nullableTime(suspendedAt),

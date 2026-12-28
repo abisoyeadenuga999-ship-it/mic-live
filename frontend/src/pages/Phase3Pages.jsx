@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { ShimmerRows, SlidingTabs, useSentState } from '../components/MicroUI';
+import { useCurrency } from '../utils/currency';
 
-const fmtUSD2 = (v) => `$${Number(v || 0).toFixed(2)}`;
 const fmtPeriod = (iso) => (iso ? iso.slice(0, 7) + ' UTC' : '');
 const fmtDate = (iso) => (iso ? new Date(iso).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : '');
 
 export function RatesAndMarginsScreen({ sites }) {
+  const { fmt, fmtSigned } = useCurrency();
   const [tab, setTab] = useState('totals');
   const [periods, setPeriods] = useState([]);
   const [rates, setRates] = useState([]);
@@ -197,16 +198,15 @@ export function RatesAndMarginsScreen({ sites }) {
                           </div>
                         </td>
                         <td className="num">
-                          <strong>{fmtUSD2(p.usage_charges)}</strong>
+                          <strong>{fmt(p.usage_charges, 2)}</strong>
                           <span className="mobile-exact-sub">${p.usage_charges}</span>
                         </td>
                         <td className="num">
-                          {fmtUSD2(p.cloud_cost)}
+                          {fmt(p.cloud_cost, 2)}
                           <span className="mobile-exact-sub">${p.cloud_cost}</span>
                         </td>
                         <td className="num" style={{ color: mVal < 0 ? 'var(--err)' : 'var(--ok)', fontWeight: 600 }}>
-                          {mVal >= 0 ? '+' : ''}
-                          {fmtUSD2(p.margin)}
+                          {fmtSigned(p.margin, 2)}
                         </td>
                         <td>
                           <span className={`tag ${p.status === 'final' ? 'tag-warn' : 'tag-ok'}`}>

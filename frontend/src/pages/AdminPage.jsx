@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { CountUp, ShimmerRows, useSentState } from '../components/MicroUI';
-
-const fmtUSD2 = (v) => `$${Number(v || 0).toFixed(2)}`;
+import { useCurrency } from '../utils/currency';
 
 function fmtDate(iso) {
   if (!iso) return '—';
@@ -16,6 +15,7 @@ function fmtDate(iso) {
 }
 
 export function AdminConsoleScreen({ user }) {
+  const { fmt } = useCurrency();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
@@ -78,6 +78,22 @@ export function AdminConsoleScreen({ user }) {
         await api.adminSuspendUser(target.id);
         setMessage(`Suspended ${target.email} and revoked active sessions.`);
       }
+      await loadAdmin();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function handlePlanChange(target, nextPlan) {
+    if (!nextPlan || nextPlan === (target.plan || 'free')) return;
+    setBusy(`plan-${target.id}`);
+    setError('');
+    setMessage('');
+    try {
+      await api.adminSetUserPlan(target.id, nextPlan);
+      setMessage(`Updated ${target.email} to ${nextPlan.toUpperCase()} plan.`);
       await loadAdmin();
     } catch (e) {
       setError(e.message);
@@ -224,6 +240,7 @@ export function AdminConsoleScreen({ user }) {
               <thead>
                 <tr>
                   <th>User</th>
+                  <th>Plan</th>
                   <th>Status</th>
                   <th className="num">Sites</th>
                   <th className="num">Clouds</th>
@@ -243,6 +260,24 @@ export function AdminConsoleScreen({ user }) {
                         <div className="field-hint mono">{u.email}</div>
                       </td>
                       <td>
+                        {u.is_admin ? (
+                          <span className="tag tag-ok">owner agency</span>
+                        ) : (
+                          <select
+                            aria-label={`Plan for ${u.email}`}
+                            className="select"
+                            style={{ width: 96, height: 28, padding: '0 6px', fontSize: 12 }}
+                            value={u.plan || 'free'}
+                            disabled={busy === `plan-${u.id}`}
+                            onChange={(e) => handlePlanChange(u, e.target.value)}
+                          >
+                            <option value="free">Free</option>
+                            <option value="pro">Pro</option>
+                            <option value="agency">Agency</option>
+                          </select>
+                        )}
+                      </td>
+                      <td>
                         <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
                           {u.is_admin && <span className="tag">owner</span>}
                           <span className={`tag ${u.suspended ? 'tag-err' : 'tag-ok'}`}>
@@ -253,7 +288,7 @@ export function AdminConsoleScreen({ user }) {
                       <td className="num">{u.site_count}</td>
                       <td className="num">{u.integration_count}</td>
                       <td className="num">{u.active_sessions}</td>
-                      <td className="num hide-mobile">{fmtUSD2(u.mtd_cloud_cost)}</td>
+                      <td className="num hide-mobile">{fmt(u.mtd_cloud_cost, 2)}</td>
                       <td className="hide-mobile" style={{ fontSize: 12, color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>
                         {fmtDate(u.created_at)}
                       </td>

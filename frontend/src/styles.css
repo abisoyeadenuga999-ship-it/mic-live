@@ -1709,6 +1709,50 @@ pre.code-block-env {
   }
 }
 
+/* AI-9 Billing & Plan Cards + Quota Meters */
+.plan-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  align-items: stretch;
+}
+
+@media (max-width: 920px) {
+  .plan-grid-3 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.plan-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.plan-card-active {
+  border-color: var(--ink);
+  box-shadow: 0 0 0 1px var(--ink);
+}
+
+.usage-meter {
+  height: 6px;
+  width: 100%;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  overflow: hidden;
+  margin-top: 8px;
+}
+
+.usage-meter-fill {
+  height: 100%;
+  background: var(--ok);
+  transition: width 220ms ease;
+}
+
+.usage-meter-fill.warn {
+  background: var(--warn);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .reveal-item {
     opacity: 1;

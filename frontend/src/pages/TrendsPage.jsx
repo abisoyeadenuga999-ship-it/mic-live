@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { CountUp, ShimmerRows, SlidingTabs } from '../components/MicroUI';
 import { AreaLineChart, DriverBarList } from '../components/TrendCharts';
+import { useCurrency } from '../utils/currency';
 
 const USAGE_METRICS = [
   { value: 'api_call', label: 'API Calls', fmt: (v) => `${Math.round(v).toLocaleString()} req` },
@@ -12,6 +13,7 @@ const USAGE_METRICS = [
 ];
 
 export function TrendsScreen({ sites }) {
+  const { code: currCode, symbol: currSymbol, isNonUSD, convert, fmt } = useCurrency();
   const [days, setDays] = useState('30');
   const [siteId, setSiteId] = useState('');
   const [usageMetric, setUsageMetric] = useState('api_call');
@@ -95,12 +97,12 @@ export function TrendsScreen({ sites }) {
 
       <section className="summary-strip" aria-label="Trend Summary">
         <div className="summary-cell">
-          <div className="cell-label">Window Spend ({days}d)</div>
+          <div className="cell-label">Window Spend ({data?.days || days}d{isNonUSD ? ` · ${currCode}` : ''})</div>
           <div className="cell-figure">
-            <CountUp value={summary.total_spend_usd || 0} decimals={2} prefix="$" />
+            <CountUp value={convert(summary.total_spend_usd || 0)} decimals={2} prefix={currSymbol} formatCommas={isNonUSD} />
           </div>
           <div className="cell-sub mono">
-            Avg ${Number(summary.avg_daily_usd || 0).toFixed(4)} / day
+            Avg {fmt(summary.avg_daily_usd || 0, isNonUSD ? 2 : 4)} / day
           </div>
         </div>
 
@@ -112,14 +114,15 @@ export function TrendsScreen({ sites }) {
             </span>
           </div>
           <div className="cell-sub">
-            2nd half vs. 1st half of {days}-day window
+            2nd half vs. 1st half of {data?.days || days}-day window
+            {data?.days && Number(days) > Number(data.days) ? ' (capped to Free 14d limit)' : ''}
           </div>
         </div>
 
         <div className="summary-cell">
           <div className="cell-label">Peak Spend Day</div>
           <div className="cell-figure">
-            <CountUp value={summary.peak_day_usd || 0} decimals={2} prefix="$" />
+            <CountUp value={convert(summary.peak_day_usd || 0)} decimals={2} prefix={currSymbol} formatCommas={isNonUSD} />
           </div>
           <div className="cell-sub mono">
             {summary.peak_date_utc ? `Peak on ${summary.peak_date_utc} UTC` : 'No spend spikes recorded'}
@@ -136,7 +139,7 @@ export function TrendsScreen({ sites }) {
           <div className="sheet">
             <div className="sheet-head">
               <div>
-                <h2 className="sheet-title">Daily Cloud Spend (USD)</h2>
+                <h2 className="sheet-title">Daily Cloud Spend ({currCode})</h2>
                 <div className="field-hint">
                   Tracks exact daily rises and drops across all connected providers.
                 </div>
@@ -147,7 +150,7 @@ export function TrendsScreen({ sites }) {
               data={points}
               valueKey="cost_usd"
               labelKey="date_utc"
-              formatValue={(v) => `$${Number(v).toFixed(2)}`}
+              formatValue={(v) => fmt(v, 2)}
               strokeColor={dir === 'rising' ? 'var(--cost-red)' : dir === 'dropping' ? 'var(--ok)' : 'var(--ink)'}
               fillColor={dir === 'rising' ? 'var(--cost-red)' : dir === 'dropping' ? 'var(--ok)' : 'var(--ink)'}
               height={220}

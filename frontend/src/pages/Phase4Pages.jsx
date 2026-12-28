@@ -1,12 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { CountUp, ShimmerRows, SlidingTabs, useSentState } from '../components/MicroUI';
-
-const fmtUSD2 = (v) => `$${Number(v || 0).toFixed(2)}`;
-const fmtSignedUSD2 = (v) => {
-  const n = Number(v || 0);
-  return `${n > 0 ? '+' : n < 0 ? '-' : ''}$${Math.abs(n).toFixed(2)}`;
-};
+import { useCurrency } from '../utils/currency';
 
 const FLAG_LABELS = {
   unmetered_spend: 'Unmetered Spend',
@@ -17,6 +12,7 @@ const FLAG_LABELS = {
 };
 
 export function CrossCheckScreen({ sites, onRefreshWorkspace }) {
+  const { fmt, fmtSigned } = useCurrency();
   const [tab, setTab] = useState('audit');
   const [period, setPeriod] = useState(() => new Date().toISOString().slice(0, 7));
   const [siteFilter, setSiteFilter] = useState('');
@@ -258,15 +254,15 @@ export function CrossCheckScreen({ sites, onRefreshWorkspace }) {
                             {Number(rc.metered_amount).toFixed(2)} {rc.unit}
                           </td>
                           <td className="num">
-                            {fmtUSD2(rc.expected_cost_usd)}
+                            {fmt(rc.expected_cost_usd, 2)}
                             <span className="mobile-exact-sub">${rc.expected_cost_usd}</span>
                           </td>
                           <td className="num">
-                            <strong>{fmtUSD2(rc.provider_cost_usd)}</strong>
+                            <strong>{fmt(rc.provider_cost_usd, 2)}</strong>
                             <span className="mobile-exact-sub">${rc.provider_cost_usd}</span>
                           </td>
                           <td className="num" style={{ color: isBad ? 'var(--err)' : 'var(--ink-2)', fontWeight: isBad ? 600 : 400 }}>
-                            {fmtSignedUSD2(rc.drift_usd)} ({rc.drift_pct}%)
+                            {fmtSigned(rc.drift_usd, 2)} ({rc.drift_pct}%)
                             <div className="field-hint">Tol: &plusmn;{rc.tolerance_pct}%</div>
                           </td>
                           <td>
@@ -329,11 +325,11 @@ export function CrossCheckScreen({ sites, onRefreshWorkspace }) {
                             <div className="field-hint">{sc.metric_count} metric(s)</div>
                           </td>
                           <td className="num">
-                            {sc.has_rates ? fmtUSD2(sc.priced_usage_usd) : <span className="field-hint">No rate set</span>}
+                            {sc.has_rates ? fmt(sc.priced_usage_usd, 2) : <span className="field-hint">No rate set</span>}
                             {sc.has_rates && <span className="mobile-exact-sub">${sc.priced_usage_usd}</span>}
                           </td>
                           <td className="num">
-                            <strong>{fmtUSD2(sc.provider_cost_usd)}</strong>
+                            <strong>{fmt(sc.provider_cost_usd, 2)}</strong>
                             <span className="mobile-exact-sub">${sc.provider_cost_usd}</span>
                           </td>
                           <td>

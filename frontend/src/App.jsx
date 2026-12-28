@@ -27,8 +27,10 @@ import { VisitorsScreen } from './pages/VisitorsPage';
 import { AdminConsoleScreen } from './pages/AdminPage';
 import { SavingsScreen } from './pages/SavingsPage';
 import { TrendsScreen } from './pages/TrendsPage';
+import { BillingScreen } from './pages/BillingPage';
 import { AssistantWidget } from './components/AssistantWidget';
 import { ShimmerRows } from './components/MicroUI';
+import { CurrencyProvider } from './utils/currency';
 
 const PAGE_TITLES = {
   '/': 'MIC | My Incurred Cost',
@@ -49,6 +51,7 @@ const PAGE_TITLES = {
   '/app/sites': 'Sites & Tags | MIC',
   '/app/keys': 'Site API Keys | MIC',
   '/app/integrations': 'Cloud Connections | MIC',
+  '/app/billing': 'Billing & Plans | MIC',
   '/app/admin': 'Owner Admin | MIC',
   '/app/settings': 'Settings | MIC'
 };
@@ -250,6 +253,7 @@ export default function App() {
       { to: '/app/sites', label: 'Sites & Tags', count: sites.length },
       { to: '/app/keys', label: 'Site API Keys', count: activeKeyCount },
       { to: '/app/integrations', label: 'Cloud Connections', count: integrations.length },
+      { to: '/app/billing', label: 'Billing & Plans', badge: (user.effective_plan || 'free').toUpperCase() },
       ...(user.is_admin ? [{ to: '/app/admin', label: 'Owner Admin' }] : []),
       { to: '/app/settings', label: 'Settings' }
     ];
@@ -257,6 +261,7 @@ export default function App() {
     const initial = (user.name || user.email || 'M').trim().charAt(0).toUpperCase();
 
     return (
+      <CurrencyProvider user={user}>
       <div className="app-layout">
         {/* Clean Vercel-Style Mobile / Tablet Header */}
         <div className="mobile-topbar">
@@ -321,6 +326,9 @@ export default function App() {
                     {typeof item.count === 'number' && (
                       <span className={`tag ${item.alert ? 'tag-err' : ''}`}>{item.count}</span>
                     )}
+                    {item.badge && (
+                      <span className={`tag ${item.badge !== 'FREE' ? 'tag-ok' : ''}`}>{item.badge}</span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -361,6 +369,9 @@ export default function App() {
                   {typeof item.count === 'number' && (
                     <span className={`tag ${item.alert ? 'tag-err' : item.live ? 'tag-ok' : ''}`}>{item.count}</span>
                   )}
+                  {item.badge && (
+                    <span className={`tag ${item.badge !== 'FREE' ? 'tag-ok' : ''}`}>{item.badge}</span>
+                  )}
                 </button>
               ))}
             </nav>
@@ -369,9 +380,13 @@ export default function App() {
           <div className="dd-wrap" ref={acctRef}>
             {acctMenuOpen && (
               <div className="dd-menu dd-menu-up" role="menu">
+                <button type="button" className="dd-item" onClick={() => navigate('/app/billing')}>
+                  <span className="dd-item-title">Billing &amp; Plans ({(user.effective_plan || 'free').toUpperCase()})</span>
+                  <span className="dd-item-desc">Quotas, Paystack &amp; global upgrades</span>
+                </button>
                 <button type="button" className="dd-item" onClick={() => navigate('/app/settings')}>
-                  <span className="dd-item-title">Account Settings</span>
-                  <span className="dd-item-desc">Profile, retention & export</span>
+                  <span className="dd-item-title">Account &amp; Currency ({user.display_currency || 'USD'})</span>
+                  <span className="dd-item-desc">FX rate, retention &amp; JSON export</span>
                 </button>
                 <button
                   type="button"
@@ -447,6 +462,8 @@ export default function App() {
             />
           ) : path === '/app/integrations' ? (
             <IntegrationsScreen integrations={integrations} onRefresh={refreshWorkspace} />
+          ) : path === '/app/billing' ? (
+            <BillingScreen user={user} navigate={navigate} />
           ) : path === '/app/admin' ? (
             <AdminConsoleScreen user={user} />
           ) : path === '/app/settings' ? (
@@ -454,6 +471,7 @@ export default function App() {
               user={user}
               costs={costs}
               integrations={integrations}
+              navigate={navigate}
               onUserUpdated={setUser}
               onAccountDeleted={() => {
                 clearLegacyStoredToken();
@@ -476,6 +494,7 @@ export default function App() {
         </main>
         <AssistantWidget navigate={navigate} />
       </div>
+      </CurrencyProvider>
     );
   }
 

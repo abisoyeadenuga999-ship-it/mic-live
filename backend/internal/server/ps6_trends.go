@@ -61,7 +61,11 @@ func computeTrendDeltaPct(recent, prior *big.Rat) (direction, deltaUSD, deltaPct
 // metered usage (api_call, bandwidth, page_view, compute, storage), visitors, and top cost drivers (Ps6 #4).
 func (s *Server) handleGetTrends(w http.ResponseWriter, r *http.Request) {
 	userID := currentUserID(r)
+	_, _, limits := s.getUserPlanLimits(r.Context(), userID)
 	days := clampTrendDays(r.URL.Query().Get("days"))
+	if limits.MaxTrendDays > 0 && days > limits.MaxTrendDays {
+		days = limits.MaxTrendDays
+	}
 	siteFilter := strings.TrimSpace(r.URL.Query().Get("site_id"))
 	if siteFilter != "" && !strings.EqualFold(siteFilter, "unallocated") && !isValidUUID(siteFilter) {
 		writeError(w, http.StatusBadRequest, "Invalid site_id")

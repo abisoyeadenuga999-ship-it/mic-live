@@ -3,9 +3,7 @@ import { api } from '../api/client';
 import { PasswordInput } from './PublicPages';
 import { CountUp, ShimmerRows, SlidingTabs, ValidTick, useSentState } from '../components/MicroUI';
 import { AreaLineChart } from '../components/TrendCharts';
-
-const fmtUSD2 = (v) => `$${Number(v || 0).toFixed(2)}`;
-const fmtUSD4 = (v) => `$${Number(v || 0).toFixed(4)}`;
+import { SUPPORTED_CURRENCIES, useCurrency } from '../utils/currency';
 
 function fmtTimestamp(iso) {
   if (!iso) return 'Not synced yet';
@@ -27,6 +25,7 @@ function getLocalTZName() {
 }
 
 export function OverviewScreen({ costs, daily, integrations, crosscheck, navigate, onQuickSync, syncing }) {
+  const { code: currCode, symbol: currSymbol, fxRate, isNonUSD, isCustomFX, convert, fmt } = useCurrency();
   const [expanded, setExpanded] = useState({ unallocated: true });
   const [sentKey, markSent] = useSentState();
   const total = Number(costs?.total_cloud_cost || 0);
@@ -93,17 +92,21 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
 
       <section className="summary-strip" aria-label="Reconciliation Totals">
         <div className="summary-cell">
-          <div className="cell-label">Total Cloud Month-to-Date</div>
-          <div className="cell-figure">
-            <CountUp value={costs?.total_cloud_cost || 0} decimals={2} prefix="$" />
+          <div className="cell-label">
+            Total Cloud Month-to-Date {isNonUSD ? `(${currCode})` : ''}
           </div>
-          <div className="cell-sub mono">${costs?.total_cloud_cost || '0.00000000'} USD</div>
+          <div className="cell-figure">
+            <CountUp value={convert(costs?.total_cloud_cost || 0)} decimals={2} prefix={currSymbol} formatCommas={isNonUSD} />
+          </div>
+          <div className="cell-sub mono">
+            ${costs?.total_cloud_cost || '0.00000000'} USD{isNonUSD ? ` · FX ${fxRate}${isCustomFX ? ' custom' : ''}` : ''}
+          </div>
         </div>
 
         <div className="summary-cell">
           <div className="cell-label">Allocated to Sites ({allocPct}%)</div>
           <div className="cell-figure" style={{ color: 'var(--ok)' }}>
-            <CountUp value={costs?.allocated_cloud_cost || 0} decimals={2} prefix="$" />
+            <CountUp value={convert(costs?.allocated_cloud_cost || 0)} decimals={2} prefix={currSymbol} formatCommas={isNonUSD} />
           </div>
           <div className="cell-sub mono">${costs?.allocated_cloud_cost || '0.00000000'} USD</div>
           <div className="alloc-bar" title={`${allocPct}% allocated`}>
@@ -114,7 +117,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
         <div className="summary-cell">
           <div className="cell-label">Unallocated (Untagged)</div>
           <div className="cell-figure" style={{ color: 'var(--warn)' }}>
-            <CountUp value={costs?.unallocated_cloud_cost || 0} decimals={2} prefix="$" />
+            <CountUp value={convert(costs?.unallocated_cloud_cost || 0)} decimals={2} prefix={currSymbol} formatCommas={isNonUSD} />
           </div>
           <div className="cell-sub mono">${costs?.unallocated_cloud_cost || '0.00000000'} USD</div>
         </div>
@@ -163,7 +166,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
             data={dailyTrendSeries}
             valueKey="total_usd"
             labelKey="date_utc"
-            formatValue={(v) => `$${Number(v).toFixed(2)}`}
+            formatValue={(v) => fmt(v, 2)}
             strokeColor="var(--ink)"
             fillColor="var(--ink)"
             height={175}
@@ -189,8 +192,8 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
                 <th>Site / Bucket</th>
               <th>Tag Mapping</th>
               <th className="num">Share</th>
-              <th className="num">MTD (USD)</th>
-              <th className="num">Exact (8-dec)</th>
+              <th className="num">MTD ({currCode})</th>
+              <th className="num">Exact USD (8-dec)</th>
             </tr>
           </thead>
           <tbody>
@@ -217,7 +220,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
                     </td>
                     <td className="num">{pct}%</td>
                     <td className="num">
-                      <strong>{fmtUSD2(site.cloud_cost)}</strong>
+                      <strong>{fmt(site.cloud_cost, 2)}</strong>
                     </td>
                     <td className="num" style={{ color: 'var(--ink-3)' }}>
                       ${site.cloud_cost}
@@ -229,7 +232,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
                         <td colSpan={3} style={{ paddingLeft: 32, color: 'var(--ink-2)', fontSize: 12.5 }}>
                           {sv.service}
                         </td>
-                        <td className="num" style={{ fontSize: 12.5 }}>{fmtUSD4(sv.cost_usd)}</td>
+                        <td className="num" style={{ fontSize: 12.5 }}>{fmt(sv.cost_usd, isNonUSD ? 2 : 4)}</td>
                         <td className="num" style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>${sv.cost_usd}</td>
                       </tr>
                     ))}
@@ -254,7 +257,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
                 {total > 0 ? ((Number(costs?.unallocated_cloud_cost || 0) / total) * 100).toFixed(1) : '0.0'}%
               </td>
               <td className="num" style={{ color: 'var(--warn)' }}>
-                <strong>{fmtUSD2(costs?.unallocated_cloud_cost)}</strong>
+                <strong>{fmt(costs?.unallocated_cloud_cost, 2)}</strong>
               </td>
               <td className="num" style={{ color: 'var(--ink-3)' }}>
                 ${costs?.unallocated_cloud_cost || '0.00000000'}
@@ -266,7 +269,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
                   <td colSpan={3} style={{ paddingLeft: 32, color: 'var(--ink-2)', fontSize: 12.5 }}>
                     {sv.service}
                   </td>
-                  <td className="num" style={{ fontSize: 12.5 }}>{fmtUSD4(sv.cost_usd)}</td>
+                  <td className="num" style={{ fontSize: 12.5 }}>{fmt(sv.cost_usd, isNonUSD ? 2 : 4)}</td>
                   <td className="num" style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>${sv.cost_usd}</td>
                 </tr>
               ))}
@@ -306,11 +309,11 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
                     <td style={{ color: 'var(--ink-2)', fontSize: 12.5 }}>
                       {(d.services || [])
                         .slice(0, 3)
-                        .map((s) => `${s.service} (${fmtUSD4(s.cost_usd)})`)
+                        .map((s) => `${s.service} (${fmt(s.cost_usd, isNonUSD ? 2 : 4)})`)
                         .join(' · ')}
                     </td>
                     <td className="num">
-                      <strong>{fmtUSD4(d.total_usd)}</strong>
+                      <strong>{fmt(d.total_usd, isNonUSD ? 2 : 4)}</strong>
                     </td>
                   </tr>
                 ))}
@@ -324,6 +327,7 @@ export function OverviewScreen({ costs, daily, integrations, crosscheck, navigat
 }
 
 export function DailyLedgerScreen({ sites }) {
+  const { code: currCode, isNonUSD, fmt } = useCurrency();
   const [filter, setFilter] = useState('');
   const [ledger, setLedger] = useState({ days: [] });
   const [loading, setLoading] = useState(true);
@@ -389,7 +393,7 @@ export function DailyLedgerScreen({ sites }) {
                   <th style={{ width: 130 }}>Date (UTC)</th>
                 <th style={{ width: 140 }}>Relative Burn</th>
                 <th>Service Breakdown</th>
-                <th className="num">Daily Total</th>
+                <th className="num">Daily Total ({currCode})</th>
                 <th className="num">Exact USD</th>
               </tr>
             </thead>
@@ -409,12 +413,12 @@ export function DailyLedgerScreen({ sites }) {
                       {(d.services || []).map((sv) => (
                         <div key={sv.service} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '1px 0' }}>
                           <span>{sv.service}</span>
-                          <span className="mono">{fmtUSD4(sv.cost_usd)}</span>
+                          <span className="mono">{fmt(sv.cost_usd, isNonUSD ? 2 : 4)}</span>
                         </div>
                       ))}
                     </td>
                     <td className="num">
-                      <strong>{fmtUSD2(d.total_usd)}</strong>
+                      <strong>{fmt(d.total_usd, 2)}</strong>
                     </td>
                     <td className="num" style={{ color: 'var(--ink-3)' }}>
                       ${d.total_usd}
@@ -432,6 +436,7 @@ export function DailyLedgerScreen({ sites }) {
 }
 
 export function SitesScreen({ costs, onRefresh }) {
+  const { fmt } = useCurrency();
   const [form, setForm] = useState({ name: '', cloud_tag_key: 'Site', cloud_tag_value: '' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -564,7 +569,7 @@ export function SitesScreen({ costs, onRefresh }) {
                         {s.cloud_tag_key}={s.cloud_tag_value}
                       </span>
                     </td>
-                    <td className="num">{fmtUSD2(s.cloud_cost)}</td>
+                    <td className="num">{fmt(s.cloud_cost, 2)}</td>
                     <td className="num">
                       <button
                         type="button"
@@ -1256,16 +1261,28 @@ export function IntegrationsScreen({ integrations, onRefresh }) {
   );
 }
 
-export function SettingsScreen({ user, costs, integrations, onUserUpdated, onAccountDeleted }) {
+export function SettingsScreen({ user, costs, integrations, navigate, onUserUpdated, onAccountDeleted }) {
   const [profile, setProfile] = useState({
     name: user?.name || '',
-    raw_retention_days: user?.raw_retention_days || 90
+    raw_retention_days: user?.raw_retention_days || 90,
+    display_currency: user?.display_currency || 'USD',
+    custom_fx_rate: user?.custom_fx_rate || ''
   });
   const [passwords, setPasswords] = useState({ current_password: '', new_password: '' });
   const [confirmDelete, setConfirmDelete] = useState('');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
+
+  const selectedCurrMeta =
+    SUPPORTED_CURRENCIES.find((c) => c.code === profile.display_currency) || SUPPORTED_CURRENCIES[0];
+  const canCustomFX = Boolean(user?.plan_limits?.custom_fx_enabled);
+  const previewFX =
+    profile.display_currency === 'USD'
+      ? 1
+      : Number(profile.custom_fx_rate) > 0
+      ? Number(profile.custom_fx_rate)
+      : selectedCurrMeta.reference_fx;
 
   async function saveProfile(e) {
     e.preventDefault();
@@ -1274,12 +1291,23 @@ export function SettingsScreen({ user, costs, integrations, onUserUpdated, onAcc
     setMessage('');
     setBusy('profile');
     try {
-      const updated = await api.updateAccount({
+      const payload = {
         name: profile.name,
-        raw_retention_days: Number(profile.raw_retention_days) || 90
-      });
+        raw_retention_days: Number(profile.raw_retention_days) || 90,
+        display_currency: profile.display_currency
+      };
+      if (canCustomFX || profile.display_currency === 'USD') {
+        payload.custom_fx_rate = profile.display_currency === 'USD' ? '' : String(profile.custom_fx_rate || '').trim();
+      }
+      const updated = await api.updateAccount(payload);
       onUserUpdated(updated);
-      setMessage('Account preferences saved.');
+      setProfile({
+        name: updated.name || '',
+        raw_retention_days: updated.raw_retention_days || 90,
+        display_currency: updated.display_currency || 'USD',
+        custom_fx_rate: updated.custom_fx_rate || ''
+      });
+      setMessage(`Account & currency preferences saved (${updated.display_currency || 'USD'}).`);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -1357,7 +1385,8 @@ export function SettingsScreen({ user, costs, integrations, onUserUpdated, onAcc
       <div className="split-2" style={{ marginBottom: 22 }}>
         <div className="sheet">
           <div className="sheet-head">
-            <h2 className="sheet-title">Profile & Retention</h2>
+            <h2 className="sheet-title">Profile, Currency &amp; Retention</h2>
+            <span className="tag">{profile.display_currency}</span>
           </div>
           <div className="sheet-body">
             <form onSubmit={saveProfile}>
@@ -1375,6 +1404,64 @@ export function SettingsScreen({ user, costs, integrations, onUserUpdated, onAcc
                   placeholder="Bisoye's Studio"
                 />
               </div>
+
+              <div className="form-grid-2">
+                <div className="field">
+                  <label htmlFor="set-curr">Display Currency</label>
+                  <select
+                    id="set-curr"
+                    className="select"
+                    value={profile.display_currency}
+                    onChange={(e) => setProfile({ ...profile, display_currency: e.target.value })}
+                  >
+                    {SUPPORTED_CURRENCIES.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.code} ({c.symbol.trim()}) — {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label htmlFor="set-fx">Custom Bank / Card FX (per 1 USD)</label>
+                  <input
+                    id="set-fx"
+                    className="input mono"
+                    disabled={profile.display_currency === 'USD' || !canCustomFX}
+                    placeholder={
+                      profile.display_currency === 'USD'
+                        ? '1.00 (USD base)'
+                        : `Default ${selectedCurrMeta.reference_fx}`
+                    }
+                    value={profile.display_currency === 'USD' ? '' : profile.custom_fx_rate}
+                    onChange={(e) => setProfile({ ...profile, custom_fx_rate: e.target.value })}
+                  />
+                </div>
+              </div>
+              <div className="field-hint" style={{ marginTop: -6, marginBottom: 14 }}>
+                {profile.display_currency === 'USD' ? (
+                  'All cloud charges are stored in exact 8-decimal USD. Switch currency anytime to view totals in NGN, GBP, EUR, CAD, AUD, ZAR, KES, or GHS.'
+                ) : (
+                  <>
+                    Live preview: <strong className="mono">$10.00 USD = {selectedCurrMeta.symbol}{(10 * previewFX).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>{' '}
+                    (rate: {previewFX} {profile.display_currency}/USD).{' '}
+                    {!canCustomFX && (
+                      <>
+                        Custom virtual-card/bank FX rates unlock on{' '}
+                        <button
+                          type="button"
+                          onClick={() => navigate && navigate('/app/billing')}
+                          style={{ border: 'none', background: 'none', padding: 0, color: 'var(--ink)', textDecoration: 'underline', cursor: 'pointer', fontSize: 'inherit' }}
+                        >
+                          Pro &amp; Agency
+                        </button>
+                        .
+                      </>
+                    )}
+                  </>
+                )}
+              </div>
+
               <div className="field">
                 <label htmlFor="set-ret">Raw event retention after rollup (days)</label>
                 <input

@@ -1,6 +1,9 @@
 package server
 
 import (
+	"crypto/hmac"
+	"crypto/sha512"
+	"encoding/hex"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -234,5 +237,105 @@ func TestAssistantIntentRoutingAndExactNumbers(t *testing.T) {
 	rSum := answerAssistantQuestion("Give me a monthly summary", snap)
 	if !strings.Contains(rSum.Answer, "$26.74") {
 		t.Fatalf("summary reply missing MTD total: %q", rSum.Answer)
+	}
+}
+
+func TestCurrencyValidationAndEffectiveFX(t *testing.T) {
+	info, ok := normalizeCurrencyCode("ngn")
+	if !ok || info.Code != "NGN" || info.Symbol != "₦" {
+		t.Fatalf("expected NGN normalization, got %+v ok=%v", info, ok)
+	}
+	if _, ok := normalizeCurrencyCode("XYZ"); ok {
+		t.Fatalf("expected unsupported currency XYZ to fail")
+	}
+
+	if fx, ok := validateCustomFXRate("1620.5"); !ok || fx != "1620.50000000" {
+		t.Fatalf("expected valid custom FX rate 1620.50000000, got %q ok=%v", fx, ok)
+	}
+	if _, ok := validateCustomFXRate("-10"); ok {
+		t.Fatalf("negative FX rate must be rejected")
+	}
+	if _, ok := validateCustomFXRate("2000000"); ok {
+		t.Fatalf("absurd FX rate must be rejected")
+	}
+
+	// USD is always forced to 1.00000000 even if custom FX is provided
+	if got := effectiveFXRate("USD", "1600"); got != "1.00000000" {
+		t.Fatalf("USD effectiveFXRate = %q, want 1.00000000", got)
+	}
+	// NGN with custom bank card FX overrides default reference rate
+	if got := effectiveFXRate("NGN", "1635.25"); got != "1635.25000000" {
+		t.Fatalf("NGN custom effectiveFXRate = %q, want 1635.25000000", got)
+	}
+	// NGN without custom FX falls back to reference FX
+	if got := effectiveFXRate("NGN", ""); got != "1550.00000000" {
+		t.Fatalf("NGN fallback effectiveFXRate = %q, want 1550.00000000", got)
+	}
+
+	// Public currency rates endpoint
+	srv := New(nil, "")
+	req := httptest.NewRequest(http.MethodGet, "/api/currency/rates", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"NGN"`) {
+		t.Fatalf("GET /api/currency/rates unexpected response: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestFreemiumPlanLimitsAndSignedPaymentWebhooks(t *testing.T) {
+	t.Setenv("MIC_SELFHOST_UNLIMITED", "")
+	t.Setenv("MIC_ADMIN_EMAILS", "")
+	srv := New(nil, "")
+
+	// Free regular user
+	stored, eff, lim := srv.resolveEffectivePlan("free", "user@example.com")
+	if stored != "free" || eff != "free" || lim.MaxSites != 2 || lim.MaxIntegrations != 1 || lim.MaxTrendDays != 14 || lim.CustomFXEnabled {
+		t.Fatalf("unexpected free limits: stored=%s eff=%s lim=%+v", stored, eff, lim)
+	}
+
+	// Pro user
+	_, effPro, limPro := srv.resolveEffectivePlan("pro", "pro@example.com")
+	if effPro != "pro" || limPro.MaxSites != -1 || limPro.MaxTrendDays != 90 || !limPro.CustomFXEnabled || limPro.WhiteLabelReports {
+		t.Fatalf("unexpected pro limits: eff=%s lim=%+v", effPro, limPro)
+	}
+
+	// Owner admin automatically gets Agency limits even if stored plan is free
+	storedAdm, effAdm, limAdm := srv.resolveEffectivePlan("free", "abisoyeadenuga999@gmail.com")
+	if storedAdm != "free" || effAdm != "agency" || !limAdm.WhiteLabelReports || !limAdm.AICircuitBreakers {
+		t.Fatalf("expected owner admin auto-agency, got stored=%s eff=%s lim=%+v", storedAdm, effAdm, limAdm)
+	}
+
+	// Self-hosted Docker unlimited mode unlocks Agency limits for any user
+	t.Setenv("MIC_SELFHOST_UNLIMITED", "true")
+	_, effSelf, limSelf := srv.resolveEffectivePlan("free", "dockeruser@local.dev")
+	if effSelf != "agency" || limSelf.MaxSites != -1 || !limSelf.CustomFXEnabled {
+		t.Fatalf("expected MIC_SELFHOST_UNLIMITED=true to unlock agency, got eff=%s lim=%+v", effSelf, limSelf)
+	}
+
+	// Paystack HMAC-SHA512 verification
+	body := []byte(`{"event":"charge.success","data":{"amount":1500000,"currency":"NGN"}}`)
+	secret := "sk_test_mic_secret_123"
+	mac := hmac.New(sha512.New, []byte(secret))
+	mac.Write(body)
+	goodSig := hex.EncodeToString(mac.Sum(nil))
+	if !verifyPaystackHMAC512(body, secret, goodSig) {
+		t.Fatalf("expected valid Paystack HMAC-SHA512 signature to pass")
+	}
+	if verifyPaystackHMAC512(body, secret, "deadbeef") {
+		t.Fatalf("expected invalid Paystack signature to fail")
+	}
+
+	// Payment plan inference (metadata + NGN kobo + USD cents thresholds)
+	if got := inferPlanFromPaymentMetadata("MIC Agency Monthly", 1000, "USD"); got != "agency" {
+		t.Fatalf("metadata agency hint got %q", got)
+	}
+	if got := inferPlanFromPaymentMetadata("", 4500000, "NGN"); got != "agency" {
+		t.Fatalf("NGN 45,000 kobo fallback got %q, want agency", got)
+	}
+	if got := inferPlanFromPaymentMetadata("", 1500000, "NGN"); got != "pro" {
+		t.Fatalf("NGN 15,000 kobo fallback got %q, want pro", got)
+	}
+	if got := inferPlanFromPaymentMetadata("", 2900, "USD"); got != "agency" {
+		t.Fatalf("USD $29.00 cents fallback got %q, want agency", got)
 	}
 }

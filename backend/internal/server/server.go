@@ -368,6 +368,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/admin/overview", s.requireAdmin(s.handleAdminOverview))
 	s.mux.HandleFunc("POST /api/admin/users/{id}/suspend", s.requireAdmin(s.handleAdminSuspendUser))
 	s.mux.HandleFunc("POST /api/admin/users/{id}/unsuspend", s.requireAdmin(s.handleAdminUnsuspendUser))
+	s.mux.HandleFunc("POST /api/admin/users/{id}/plan", s.requireAdmin(s.handleAdminSetUserPlan))
 	s.mux.HandleFunc("DELETE /api/admin/users/{id}", s.requireAdmin(s.handleAdminDeleteUser))
 	s.mux.HandleFunc("POST /api/admin/otp/unlock", s.requireAdmin(s.handleAdminUnlockOTP))
 
@@ -381,6 +382,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/savings", s.requireUser(s.handleGetSavings))
 	s.mux.HandleFunc("GET /api/trends", s.requireUser(s.handleGetTrends))
 	s.mux.HandleFunc("POST /api/assistant/ask", s.requireUser(s.handleAssistantAsk))
+
+	// AI-7 & AI-9: Multi-Currency FX & Freemium Plan Engine + Signed Payment Webhooks
+	s.mux.HandleFunc("GET /api/currency/rates", s.handleCurrencyRates)
+	s.mux.HandleFunc("GET /api/billing/plan", s.requireUser(s.handleGetBillingPlan))
+	s.mux.HandleFunc("POST /api/webhooks/paystack", s.handlePaystackWebhook)
+	s.mux.HandleFunc("POST /api/webhooks/lemonsqueezy", s.handleLemonSqueezyWebhook)
 }
 
 func (s *Server) withBodyLimit(next http.Handler) http.Handler {
@@ -1115,6 +1122,17 @@ func (s *Server) issueSessionResponse(
 		SameSite: http.SameSiteLaxMode,
 	})
 
+	var plan, displayCurr string
+	var customFX sql.NullString
+	_ = s.db.QueryRowContext(r.Context(), `
+		SELECT COALESCE(plan, 'free'), COALESCE(display_currency, 'USD'), custom_fx_rate::text
+		FROM users WHERE id = $1
+	`, userID).Scan(&plan, &displayCurr, &customFX)
+	storedPlan, effPlan, limits := s.resolveEffectivePlan(plan, email)
+	if displayCurr == "" {
+		displayCurr = "USD"
+	}
+
 	writeJSON(w, statusCode, map[string]any{
 		"user": map[string]any{
 			"id":                 userID,
@@ -1122,6 +1140,12 @@ func (s *Server) issueSessionResponse(
 			"name":               name,
 			"raw_retention_days": retentionDays,
 			"is_admin":           s.isAdminEmail(email),
+			"plan":               storedPlan,
+			"effective_plan":     effPlan,
+			"plan_limits":        limits,
+			"display_currency":   displayCurr,
+			"custom_fx_rate":     customFX.String,
+			"effective_fx_rate":  effectiveFXRate(displayCurr, customFX.String),
 			"created_at":         createdAt,
 		},
 	})
@@ -1146,24 +1170,33 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	userID := currentUserID(r)
-	var email, name string
+	var email, name, plan, displayCurr string
+	var customFX sql.NullString
 	var retentionDays int
 	var createdAt time.Time
 	err := s.db.QueryRowContext(r.Context(), `
-		SELECT email, name, raw_retention_days, created_at
+		SELECT email, name, raw_retention_days, COALESCE(plan, 'free'),
+		       COALESCE(display_currency, 'USD'), custom_fx_rate::text, created_at
 		FROM users
 		WHERE id = $1
-	`, userID).Scan(&email, &name, &retentionDays, &createdAt)
+	`, userID).Scan(&email, &name, &retentionDays, &plan, &displayCurr, &customFX, &createdAt)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "User not found")
 		return
 	}
+	storedPlan, effPlan, limits := s.resolveEffectivePlan(plan, email)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":                 userID,
 		"email":              email,
 		"name":               name,
 		"raw_retention_days": retentionDays,
 		"is_admin":           s.isAdminEmail(email),
+		"plan":               storedPlan,
+		"effective_plan":     effPlan,
+		"plan_limits":        limits,
+		"display_currency":   displayCurr,
+		"custom_fx_rate":     customFX.String,
+		"effective_fx_rate":  effectiveFXRate(displayCurr, customFX.String),
 		"created_at":         createdAt,
 	})
 }
@@ -1171,44 +1204,111 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	userID := currentUserID(r)
 	var req struct {
-		Name             string `json:"name"`
-		RawRetentionDays int    `json:"raw_retention_days"`
+		Name             *string `json:"name"`
+		RawRetentionDays *int    `json:"raw_retention_days"`
+		DisplayCurrency  *string `json:"display_currency"`
+		CustomFXRate     *string `json:"custom_fx_rate"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
 		return
 	}
-	name := strings.TrimSpace(req.Name)
-	if len(name) > 120 {
-		name = name[:120]
-	}
-	days := req.RawRetentionDays
-	if days <= 0 {
-		days = 90
-	}
-	if days < 7 || days > 3650 {
-		writeError(w, http.StatusBadRequest, "Raw retention days must be between 7 and 3650")
+
+	var curEmail, curName, curPlan, curCurr string
+	var curFX sql.NullString
+	var curDays int
+	var createdAt time.Time
+	if err := s.db.QueryRowContext(r.Context(), `
+		SELECT email, name, raw_retention_days, COALESCE(plan, 'free'),
+		       COALESCE(display_currency, 'USD'), custom_fx_rate::text, created_at
+		FROM users WHERE id = $1
+	`, userID).Scan(&curEmail, &curName, &curDays, &curPlan, &curCurr, &curFX, &createdAt); err != nil {
+		writeError(w, http.StatusNotFound, "User not found")
 		return
 	}
 
-	var email string
-	var createdAt time.Time
-	err := s.db.QueryRowContext(r.Context(), `
+	storedPlan, effPlan, limits := s.resolveEffectivePlan(curPlan, curEmail)
+
+	name := curName
+	if req.Name != nil {
+		name = strings.TrimSpace(*req.Name)
+		if len(name) > 120 {
+			name = name[:120]
+		}
+	}
+	days := curDays
+	if req.RawRetentionDays != nil {
+		days = *req.RawRetentionDays
+		if days <= 0 {
+			days = 90
+		}
+		if days < 7 || days > 3650 {
+			writeError(w, http.StatusBadRequest, "Raw retention days must be between 7 and 3650")
+			return
+		}
+	}
+
+	displayCurr := curCurr
+	if req.DisplayCurrency != nil {
+		info, ok := normalizeCurrencyCode(*req.DisplayCurrency)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "Unsupported display currency")
+			return
+		}
+		displayCurr = info.Code
+	}
+
+	var nextFX sql.NullString = curFX
+	if req.CustomFXRate != nil {
+		rawFX := strings.TrimSpace(*req.CustomFXRate)
+		if rawFX == "" {
+			nextFX = sql.NullString{Valid: false}
+		} else {
+			if !limits.CustomFXEnabled {
+				writeError(w, http.StatusPaymentRequired, "Custom bank/card FX rates are available on the Pro plan. Switch to reference FX or upgrade on Billing & Plans.")
+				return
+			}
+			cleanFX, ok := validateCustomFXRate(rawFX)
+			if !ok {
+				writeError(w, http.StatusBadRequest, "Custom FX rate must be a positive number (up to 1,000,000)")
+				return
+			}
+			nextFX = sql.NullString{String: cleanFX, Valid: true}
+		}
+	}
+	if displayCurr == "USD" {
+		nextFX = sql.NullString{Valid: false}
+	}
+
+	var dbFX any
+	if nextFX.Valid {
+		dbFX = nextFX.String
+	}
+
+	_, err := s.db.ExecContext(r.Context(), `
 		UPDATE users
-		SET name = $2, raw_retention_days = $3
+		SET name = $2,
+		    raw_retention_days = $3,
+		    display_currency = $4,
+		    custom_fx_rate = $5::numeric(20,8)
 		WHERE id = $1
-		RETURNING email, created_at
-	`, userID, name, days).Scan(&email, &createdAt)
+	`, userID, name, days, displayCurr, dbFX)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to update account settings")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":                 userID,
-		"email":              email,
+		"email":              curEmail,
 		"name":               name,
 		"raw_retention_days": days,
-		"is_admin":           s.isAdminEmail(email),
+		"is_admin":           s.isAdminEmail(curEmail),
+		"plan":               storedPlan,
+		"effective_plan":     effPlan,
+		"plan_limits":        limits,
+		"display_currency":   displayCurr,
+		"custom_fx_rate":     nextFX.String,
+		"effective_fx_rate":  effectiveFXRate(displayCurr, nextFX.String),
 		"created_at":         createdAt,
 	})
 }
@@ -1345,6 +1445,17 @@ func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// AI-9: Enforce plan site quota cleanly (self-host unlimited & owner admin bypass automatically)
+	_, _, limits := s.getUserPlanLimits(r.Context(), userID)
+	if limits.MaxSites > 0 {
+		var curCount int
+		_ = s.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM sites WHERE user_id = $1`, userID).Scan(&curCount)
+		if curCount >= limits.MaxSites {
+			writeError(w, http.StatusPaymentRequired, fmt.Sprintf("Free plan supports up to %d sites. Upgrade to Pro on Billing & Plans for unlimited sites.", limits.MaxSites))
+			return
+		}
+	}
+
 	var id, pulseToken string
 	var createdAt time.Time
 	err := s.db.QueryRowContext(r.Context(), `
@@ -1446,6 +1557,17 @@ func (s *Server) handleCreateIntegration(w http.ResponseWriter, r *http.Request)
 	if containsForbiddenSecret(string(req.Config)) {
 		writeError(w, http.StatusBadRequest, "Secret keys cannot be saved in PostgreSQL. Provide only non-secret provider metadata and store tokens in .env (Rule 7).")
 		return
+	}
+
+	// AI-9: Enforce plan cloud-connection quota cleanly
+	_, _, limits := s.getUserPlanLimits(r.Context(), userID)
+	if limits.MaxIntegrations > 0 {
+		var curIntg int
+		_ = s.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM integrations WHERE user_id = $1 AND status != 'revoked'`, userID).Scan(&curIntg)
+		if curIntg >= limits.MaxIntegrations {
+			writeError(w, http.StatusPaymentRequired, fmt.Sprintf("Free plan supports %d cloud connection. Upgrade to Pro on Billing & Plans for unlimited multi-cloud & cPanel connections.", limits.MaxIntegrations))
+			return
+		}
 	}
 
 	var cleanCfgObj any

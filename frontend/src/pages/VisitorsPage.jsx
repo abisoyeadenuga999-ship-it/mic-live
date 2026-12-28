@@ -1,9 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { CountUp, ShimmerRows, useSentState } from '../components/MicroUI';
-
-const fmtUSD2 = (v) => `$${Number(v || 0).toFixed(2)}`;
-const fmtUSD4 = (v) => `$${Number(v || 0).toFixed(4)}`;
+import { useCurrency } from '../utils/currency';
 
 function fmtLastSeen(iso) {
   if (!iso) return 'No visits yet';
@@ -16,6 +14,7 @@ function fmtLastSeen(iso) {
 }
 
 export function VisitorsScreen({ sites, navigate }) {
+  const { symbol: currSymbol, isNonUSD, convert, fmt } = useCurrency();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [selectedSiteId, setSelectedSiteId] = useState('');
@@ -144,10 +143,10 @@ export function VisitorsScreen({ sites, navigate }) {
         <div className="summary-cell">
           <div className="cell-label">Avg Cost per Visitor (MTD)</div>
           <div className="cell-figure">
-            <CountUp value={summary.avg_cost_per_visitor || 0} decimals={4} prefix="$" />
+            <CountUp value={convert(summary.avg_cost_per_visitor || 0)} decimals={isNonUSD ? 2 : 4} prefix={currSymbol} formatCommas={isNonUSD} />
           </div>
           <div className="cell-sub mono">
-            {fmtUSD2(summary.allocated_cloud_cost)} allocated &divide; {summary.month_unique || 0} visitor(s)
+            {fmt(summary.allocated_cloud_cost, 2)} allocated &divide; {summary.month_unique || 0} visitor(s)
           </div>
         </div>
       </section>
@@ -251,9 +250,9 @@ export function VisitorsScreen({ sites, navigate }) {
                     <td className="num">{s.today_unique}</td>
                     <td className="num"><strong>{s.month_unique}</strong></td>
                     <td className="num hide-mobile">{Number(s.month_hits || 0).toLocaleString()}</td>
-                    <td className="num">{fmtUSD2(s.mtd_cloud_cost)}</td>
+                    <td className="num">{fmt(s.mtd_cloud_cost, 2)}</td>
                     <td className="num">
-                      <strong>{s.month_unique > 0 ? fmtUSD4(s.cost_per_visitor) : '—'}</strong>
+                      <strong>{s.month_unique > 0 ? fmt(s.cost_per_visitor, isNonUSD ? 2 : 4) : '—'}</strong>
                       {s.month_unique > 0 && (
                         <span className="mobile-exact-sub">${s.cost_per_visitor}</span>
                       )}

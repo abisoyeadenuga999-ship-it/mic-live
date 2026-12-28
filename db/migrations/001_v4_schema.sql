@@ -5,15 +5,25 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- 1. Accounts / Users (no account_type tiers or subscription_status in v4)
 CREATE TABLE IF NOT EXISTS users (
-    id                 uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    email              text NOT NULL UNIQUE,
-    password_hash      text NOT NULL,
-    name               text NOT NULL DEFAULT '',
-    raw_retention_days integer NOT NULL DEFAULT 90 CHECK (raw_retention_days >= 1),
-    suspended_at       timestamptz,
-    created_at         timestamptz NOT NULL DEFAULT now()
+    id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    email               text NOT NULL UNIQUE,
+    password_hash       text NOT NULL,
+    name                text NOT NULL DEFAULT '',
+    raw_retention_days  integer NOT NULL DEFAULT 90 CHECK (raw_retention_days >= 1),
+    suspended_at        timestamptz,
+    plan                text NOT NULL DEFAULT 'free' CHECK (plan IN ('free', 'pro', 'agency')),
+    plan_updated_at     timestamptz,
+    billing_customer_id text NOT NULL DEFAULT '',
+    display_currency    text NOT NULL DEFAULT 'USD',
+    custom_fx_rate      numeric(20,8),
+    created_at          timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_at timestamptz;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS plan text NOT NULL DEFAULT 'free';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_updated_at timestamptz;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS billing_customer_id text NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS display_currency text NOT NULL DEFAULT 'USD';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS custom_fx_rate numeric(20,8);
 
 -- Dashboard login sessions (stores SHA-256 hash of bearer/cookie token only)
 CREATE TABLE IF NOT EXISTS sessions (
@@ -278,14 +288,15 @@ CREATE TABLE IF NOT EXISTS budget_alerts (
 );
 CREATE INDEX IF NOT EXISTS idx_budget_alerts_user_time ON budget_alerts(user_id, received_at DESC);
 
--- Idempotent constraint upgrade (TB-5: skips table locks & scans completely once all 5 tables already allow 'cpanel')
+-- Idempotent constraint upgrade (TB-5 + Ps6 #10: skips locks once 'cpanel' + AI providers + AI event types are present)
 DO $$
 DECLARE
     r record;
-    already_ok int;
+    prov_ok int;
+    ev_ok int;
 BEGIN
     SELECT COUNT(DISTINCT conrelid)
-    INTO already_ok
+    INTO prov_ok
     FROM pg_constraint
     WHERE contype = 'c'
       AND conrelid IN (
@@ -296,36 +307,134 @@ BEGIN
           'budget_alerts'::regclass
       )
       AND pg_get_constraintdef(oid) LIKE '%provider%'
-      AND pg_get_constraintdef(oid) LIKE '%cpanel%';
+      AND pg_get_constraintdef(oid) LIKE '%openai%';
 
-    IF already_ok = 5 THEN
-        RETURN;
+    IF prov_ok < 5 THEN
+        FOR r IN
+            SELECT conrelid::regclass::text AS tbl, conname
+            FROM pg_constraint
+            WHERE contype = 'c'
+              AND conrelid IN (
+                  'integrations'::regclass,
+                  'cloud_costs'::regclass,
+                  'crosscheck_rules'::regclass,
+                  'webhook_endpoints'::regclass,
+                  'budget_alerts'::regclass
+              )
+              AND pg_get_constraintdef(oid) LIKE '%provider%'
+        LOOP
+            EXECUTE format('ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I', r.tbl, r.conname);
+        END LOOP;
+
+        ALTER TABLE integrations ADD CONSTRAINT integrations_provider_check
+            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'openai', 'gemini', 'anthropic'));
+        ALTER TABLE cloud_costs ADD CONSTRAINT cloud_costs_provider_check
+            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'openai', 'gemini', 'anthropic'));
+        ALTER TABLE crosscheck_rules ADD CONSTRAINT crosscheck_rules_provider_check
+            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'openai', 'gemini', 'anthropic', '*'));
+        ALTER TABLE webhook_endpoints ADD CONSTRAINT webhook_endpoints_provider_check
+            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'openai', 'gemini', 'anthropic', '*'));
+        ALTER TABLE budget_alerts ADD CONSTRAINT budget_alerts_provider_check
+            CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', 'openai', 'gemini', 'anthropic'));
     END IF;
 
-    FOR r IN
-        SELECT conrelid::regclass::text AS tbl, conname
-        FROM pg_constraint
-        WHERE contype = 'c'
-          AND conrelid IN (
-              'integrations'::regclass,
-              'cloud_costs'::regclass,
-              'crosscheck_rules'::regclass,
-              'webhook_endpoints'::regclass,
-              'budget_alerts'::regclass
-          )
-          AND pg_get_constraintdef(oid) LIKE '%provider%'
-    LOOP
-        EXECUTE format('ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I', r.tbl, r.conname);
-    END LOOP;
+    SELECT COUNT(*)
+    INTO ev_ok
+    FROM pg_constraint
+    WHERE contype = 'c'
+      AND conrelid IN ('usage_events'::regclass, 'crosscheck_rules'::regclass)
+      AND pg_get_constraintdef(oid) LIKE '%event_type%'
+      AND pg_get_constraintdef(oid) LIKE '%llm_tokens%';
 
-    ALTER TABLE integrations ADD CONSTRAINT integrations_provider_check
-        CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel'));
-    ALTER TABLE cloud_costs ADD CONSTRAINT cloud_costs_provider_check
-        CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel'));
-    ALTER TABLE crosscheck_rules ADD CONSTRAINT crosscheck_rules_provider_check
-        CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', '*'));
-    ALTER TABLE webhook_endpoints ADD CONSTRAINT webhook_endpoints_provider_check
-        CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel', '*'));
-    ALTER TABLE budget_alerts ADD CONSTRAINT budget_alerts_provider_check
-        CHECK (provider IN ('aws', 'cpanel', 'gcp', 'azure', 'cloudflare', 'vercel'));
+    IF ev_ok < 2 THEN
+        FOR r IN
+            SELECT conrelid::regclass::text AS tbl, conname
+            FROM pg_constraint
+            WHERE contype = 'c'
+              AND conrelid IN ('usage_events'::regclass, 'crosscheck_rules'::regclass)
+              AND pg_get_constraintdef(oid) LIKE '%event_type%'
+        LOOP
+            EXECUTE format('ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I', r.tbl, r.conname);
+        END LOOP;
+
+        ALTER TABLE usage_events ADD CONSTRAINT usage_events_event_type_check
+            CHECK (event_type IN ('bandwidth', 'storage_snapshot', 'api_call', 'page_view', 'compute', 'llm_tokens', 'agent_run'));
+        ALTER TABLE crosscheck_rules ADD CONSTRAINT crosscheck_rules_event_type_check
+            CHECK (event_type IN ('bandwidth', 'storage_snapshot', 'api_call', 'page_view', 'compute', 'llm_tokens', 'agent_run'));
+    END IF;
 END $$;
+
+-- 16. Plan Change & Payment Webhook Audit Log (AI-9: Freemium Plan Engine)
+CREATE TABLE IF NOT EXISTS plan_events (
+    id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id        uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider       text NOT NULL DEFAULT 'manual' CHECK (provider IN ('manual', 'paystack', 'lemonsqueezy', 'paddle', 'system')),
+    event_type     text NOT NULL,
+    from_plan      text NOT NULL DEFAULT 'free',
+    to_plan        text NOT NULL,
+    amount_display text NOT NULL DEFAULT '',
+    external_ref   text NOT NULL DEFAULT '',
+    created_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_plan_events_user ON plan_events(user_id, created_at DESC);
+
+-- 17. Read-Only Client Share Links (AI-6: Branded / White-Label Client Reports)
+CREATE TABLE IF NOT EXISTS client_share_links (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id     uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    site_id     uuid NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    customer_id uuid REFERENCES customers(id) ON DELETE SET NULL,
+    label       text NOT NULL,
+    share_slug  text NOT NULL UNIQUE,
+    white_label boolean NOT NULL DEFAULT false,
+    expires_at  timestamptz,
+    revoked_at  timestamptz,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_client_share_links_user ON client_share_links(user_id, created_at DESC);
+
+-- 18. Proactive Spend-Spike & Digest Alert Channels (AI-8: Brevo Email + Slack/Discord/Telegram)
+CREATE TABLE IF NOT EXISTS alert_channels (
+    id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id          uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    channel_type     text NOT NULL CHECK (channel_type IN ('email', 'slack', 'discord', 'telegram', 'webhook')),
+    label            text NOT NULL,
+    target           text NOT NULL,
+    spike_multiplier numeric(10,2) NOT NULL DEFAULT 2.00 CHECK (spike_multiplier >= 1.10),
+    monthly_cap_usd  numeric(20,8) NOT NULL DEFAULT 0 CHECK (monthly_cap_usd >= 0),
+    weekly_digest    boolean NOT NULL DEFAULT true,
+    enabled          boolean NOT NULL DEFAULT true,
+    last_notified_at timestamptz,
+    created_at       timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_alert_channels_user ON alert_channels(user_id);
+
+-- 19. Automated AI/Agent Outbound HMAC Circuit-Breakers (Ps6 #10 Capstone)
+CREATE TABLE IF NOT EXISTS circuit_breakers (
+    id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id           uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    site_id           uuid REFERENCES sites(id) ON DELETE CASCADE,
+    customer_id       uuid REFERENCES customers(id) ON DELETE SET NULL,
+    name              text NOT NULL,
+    max_monthly_usd   numeric(20,8) NOT NULL DEFAULT 0 CHECK (max_monthly_usd >= 0),
+    min_margin_usd    numeric(20,8),
+    webhook_url       text NOT NULL,
+    enabled           boolean NOT NULL DEFAULT true,
+    last_triggered_at timestamptz,
+    trigger_count     integer NOT NULL DEFAULT 0,
+    created_at        timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_circuit_breakers_user ON circuit_breakers(user_id);
+
+CREATE TABLE IF NOT EXISTS circuit_breaker_events (
+    id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    breaker_id   uuid NOT NULL REFERENCES circuit_breakers(id) ON DELETE CASCADE,
+    user_id      uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    reason       text NOT NULL,
+    actual_usd   numeric(20,8) NOT NULL DEFAULT 0,
+    margin_usd   numeric(20,8) NOT NULL DEFAULT 0,
+    http_status  integer NOT NULL DEFAULT 0,
+    delivered    boolean NOT NULL DEFAULT false,
+    triggered_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_cb_events_user ON circuit_breaker_events(user_id, triggered_at DESC);
