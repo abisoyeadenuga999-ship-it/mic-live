@@ -377,9 +377,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/visitors", s.requireUser(s.handleGetVisitors))
 	s.mux.HandleFunc("POST /api/visitors/test", s.requireUser(s.handleTestVisitorPing))
 
-	// Ps6 #3 & #4: Auto Cost-Saving Suggestions & Visual Rising/Dropping Trend Graphs
+	// Ps6 #3, #4 & #5: Savings Suggestions, Trend Graphs & In-App Ledger Assistant
 	s.mux.HandleFunc("GET /api/savings", s.requireUser(s.handleGetSavings))
 	s.mux.HandleFunc("GET /api/trends", s.requireUser(s.handleGetTrends))
+	s.mux.HandleFunc("POST /api/assistant/ask", s.requireUser(s.handleAssistantAsk))
 }
 
 func (s *Server) withBodyLimit(next http.Handler) http.Handler {

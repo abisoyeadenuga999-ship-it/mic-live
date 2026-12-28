@@ -223,6 +223,8 @@ export const api = {
     if (siteId) params.set('site_id', siteId);
     return request(`/api/trends?${params.toString()}`);
   },
+  askAssistant: (question) =>
+    request('/api/assistant/ask', { method: 'POST', body: JSON.stringify({ question }) }),
 
   sendEventWithKey: async (siteKey, payload) => {
     let res;

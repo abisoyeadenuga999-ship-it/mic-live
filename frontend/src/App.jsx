@@ -27,6 +27,7 @@ import { VisitorsScreen } from './pages/VisitorsPage';
 import { AdminConsoleScreen } from './pages/AdminPage';
 import { SavingsScreen } from './pages/SavingsPage';
 import { TrendsScreen } from './pages/TrendsPage';
+import { AssistantWidget } from './components/AssistantWidget';
 import { ShimmerRows } from './components/MicroUI';
 
 const PAGE_TITLES = {
@@ -473,6 +474,7 @@ export default function App() {
             />
           )}
         </main>
+        <AssistantWidget navigate={navigate} />
       </div>
     );
   }

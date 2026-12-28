@@ -171,3 +171,68 @@ func TestTrendsWindowClampingAndDeltaMath(t *testing.T) {
 		t.Fatalf("expected dropping -50.0%%, got dir=%s pct=%s", dir2, pct2)
 	}
 }
+
+func TestAssistantIntentRoutingAndExactNumbers(t *testing.T) {
+	snap := assistantSnapshot{
+		Period:           "2026-12",
+		DaysElapsed:      28,
+		DaysInMonth:      31,
+		TotalMTD:         ratFromStr("26.74"),
+		AllocatedMTD:     ratFromStr("24.87"),
+		UnallocatedMTD:   ratFromStr("1.87"),
+		ProjectedMonthly: ratFromStr("29.60"),
+		TopSiteName:      "Client Portal",
+		TopSiteCost:      "19.22",
+		TopService:       "Amazon EC2",
+		TopServiceCost:   "14.10",
+		UnallocServices:  []string{"Amazon VPC", "Tax"},
+		TrendDir:         "dropping",
+		TrendDeltaPct:    "-12.5",
+		PeakDayUSD:       "3.4000",
+		PeakDateUTC:      "2026-12-10",
+		ActiveNow:        4,
+		TodayUnique:      35,
+		MonthUnique:      420,
+		MonthHits:        1900,
+		AvgCostPerVis:    "0.0592",
+		UnackedAlerts:    1,
+		CrossCheckRules:  2,
+		MonthlySavings:   ratFromStr("18.50"),
+		AnnualSavings:    ratFromStr("222.00"),
+		CheapestPlatform: platformEstimate{Platform: "Cloudflare", TierLabel: "Free Tier", MonthlyUSD: "0.00", Cheapest: true},
+		Recs: []savingsRecommendation{
+			{
+				Title:               "Move Client Portal from AWS to Cloudflare",
+				CurrentPlatform:     "AWS",
+				RecommendedPlatform: "Cloudflare",
+				MonthlySavingsUSD:   "18.50",
+				Reason:              "Low bandwidth fits edge free tier.",
+			},
+		},
+	}
+
+	rSav := answerAssistantQuestion("How can I save money with a cheaper platform?", snap)
+	if !strings.Contains(rSav.Answer, "$18.50/mo") {
+		t.Fatalf("savings reply missing exact savings: %q", rSav.Answer)
+	}
+
+	rVis := answerAssistantQuestion("How many visitors are active right now?", snap)
+	if !strings.Contains(rVis.Answer, "4 visitor(s) active right now") || !strings.Contains(rVis.Answer, "$0.0592") {
+		t.Fatalf("visitors reply missing live counts: %q", rVis.Answer)
+	}
+
+	rUnalloc := answerAssistantQuestion("What is in Unallocated?", snap)
+	if !strings.Contains(rUnalloc.Answer, "$1.87") || !strings.Contains(rUnalloc.Answer, "Amazon VPC") {
+		t.Fatalf("unallocated reply missing untagged details: %q", rUnalloc.Answer)
+	}
+
+	rTrend := answerAssistantQuestion("Is my spend rising or dropping?", snap)
+	if !strings.Contains(rTrend.Answer, "dropping") || !strings.Contains(rTrend.Answer, "Amazon EC2") {
+		t.Fatalf("trend reply missing direction/driver: %q", rTrend.Answer)
+	}
+
+	rSum := answerAssistantQuestion("Give me a monthly summary", snap)
+	if !strings.Contains(rSum.Answer, "$26.74") {
+		t.Fatalf("summary reply missing MTD total: %q", rSum.Answer)
+	}
+}
