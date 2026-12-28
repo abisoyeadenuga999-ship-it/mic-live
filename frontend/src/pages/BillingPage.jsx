@@ -68,8 +68,6 @@ export function BillingScreen({ user, navigate }) {
 
   const badgeLabel = user?.is_admin
     ? 'Owner Admin (Agency Unlimited)'
-    : data?.is_selfhost_unlimited
-    ? 'Self-Hosted Open-Core (Unlimited)'
     : `${effectivePlan.toUpperCase()} Plan`;
 
   return (
@@ -78,7 +76,7 @@ export function BillingScreen({ user, navigate }) {
         <div>
           <h1 className="page-title">Billing &amp; Plan Limits</h1>
           <div className="page-sub">
-            Dual-track MIC licensing: free forever when self-hosted on Docker, or hosted Free / Pro / Agency tiers on MIC Cloud.
+            Start free in 60 seconds and scale cleanly to Pro or Agency as your sites, cloud accounts, and client workloads grow.
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -223,18 +221,24 @@ export function BillingScreen({ user, navigate }) {
           <div className="split-2" style={{ marginBottom: 22 }}>
             <div className="sheet">
               <div className="sheet-head">
-                <h2 className="sheet-title">Self-Hosted Open-Core ($0 Forever)</h2>
-                <span className="tag">Docker Compose</span>
+                <h2 className="sheet-title">Annual Billing &amp; Custom Team Plans</h2>
+                <span className="tag">Support</span>
               </div>
               <div className="sheet-body">
                 <p style={{ marginTop: 0, fontSize: 13.5, color: 'var(--ink-2)' }}>
-                  Prefer to run MIC on your own laptop, Raspberry Pi, or $5/mo VPS? Self-hosted Docker instances unlock unlimited sites, cloud connections, 90-day trend graphs, and custom bank FX rates with zero subscription fee by setting one environment variable:
+                  Need annual invoicing, dedicated onboarding for a larger cloud engineering team, or custom multi-account reporting limits? Reach out directly and we&apos;ll tailor a plan for your organization:
                 </p>
-                <pre className="code-block code-block-env" style={{ margin: '0 0 10px' }}>
-                  MIC_SELFHOST_UNLIMITED=true
-                </pre>
+                <p style={{ margin: '0 0 10px' }}>
+                  <a
+                    href="mailto:myincurredcost@gmail.com"
+                    className="mono"
+                    style={{ fontWeight: 600, color: 'var(--ink)', textDecoration: 'underline' }}
+                  >
+                    myincurredcost@gmail.com
+                  </a>
+                </p>
                 <div className="field-hint">
-                  You only pay for MIC Cloud if you want managed hosting, zero maintenance, automatic backups, and hosted OTP delivery.
+                  Cancel or switch plans anytime — downgrading back to Free never deletes your stored ledger or historical snapshots.
                 </div>
               </div>
             </div>

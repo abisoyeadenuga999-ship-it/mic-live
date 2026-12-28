@@ -285,7 +285,6 @@ func TestCurrencyValidationAndEffectiveFX(t *testing.T) {
 }
 
 func TestFreemiumPlanLimitsAndSignedPaymentWebhooks(t *testing.T) {
-	t.Setenv("MIC_SELFHOST_UNLIMITED", "")
 	t.Setenv("MIC_ADMIN_EMAILS", "")
 	srv := New(nil, "")
 
@@ -305,13 +304,6 @@ func TestFreemiumPlanLimitsAndSignedPaymentWebhooks(t *testing.T) {
 	storedAdm, effAdm, limAdm := srv.resolveEffectivePlan("free", "abisoyeadenuga999@gmail.com")
 	if storedAdm != "free" || effAdm != "agency" || !limAdm.WhiteLabelReports || !limAdm.AICircuitBreakers {
 		t.Fatalf("expected owner admin auto-agency, got stored=%s eff=%s lim=%+v", storedAdm, effAdm, limAdm)
-	}
-
-	// Self-hosted Docker unlimited mode unlocks Agency limits for any user
-	t.Setenv("MIC_SELFHOST_UNLIMITED", "true")
-	_, effSelf, limSelf := srv.resolveEffectivePlan("free", "dockeruser@local.dev")
-	if effSelf != "agency" || limSelf.MaxSites != -1 || !limSelf.CustomFXEnabled {
-		t.Fatalf("expected MIC_SELFHOST_UNLIMITED=true to unlock agency, got eff=%s lim=%+v", effSelf, limSelf)
 	}
 
 	// Paystack HMAC-SHA512 verification

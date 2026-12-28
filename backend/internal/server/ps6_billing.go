@@ -87,17 +87,13 @@ func isValidPlanName(p string) bool {
 	}
 }
 
-func isSelfHostUnlimited() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("MIC_SELFHOST_UNLIMITED")), "true")
-}
-
 func (s *Server) resolveEffectivePlan(rawPlan, email string) (storedPlan, effectivePlan string, limits PlanLimits) {
 	storedPlan = strings.ToLower(strings.TrimSpace(rawPlan))
 	if !isValidPlanName(storedPlan) {
 		storedPlan = "free"
 	}
 	effectivePlan = storedPlan
-	if isSelfHostUnlimited() || s.isAdminEmail(email) {
+	if s.isAdminEmail(email) {
 		effectivePlan = "agency"
 	}
 	return storedPlan, effectivePlan, limitsForPlan(effectivePlan)
@@ -196,10 +192,9 @@ func (s *Server) handleGetBillingPlan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"plan":                  storedPlan,
-		"effective_plan":        effectivePlan,
-		"is_selfhost_unlimited": isSelfHostUnlimited(),
-		"limits":                limits,
+		"plan":           storedPlan,
+		"effective_plan": effectivePlan,
+		"limits":         limits,
 		"usage": map[string]any{
 			"sites_used":        sitesUsed,
 			"integrations_used": integrationsUsed,

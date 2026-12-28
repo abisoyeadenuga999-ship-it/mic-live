@@ -357,7 +357,7 @@ export function HomePage({ navigate, user }) {
             )}
           </div>
           <p className="field-hint" style={{ marginTop: 14 }}>
-            Self-hostable infrastructure ledger. Zero payment lock-in, zero raw secrets stored.
+            Read-only infrastructure ledger. Cancel anytime, zero raw secrets stored.
           </p>
         </div>
 
@@ -1262,7 +1262,7 @@ export function TermsPage() {
 
         <h2>Subscriptions, Cancellation &amp; Refunds</h2>
         <ul>
-          <li><strong>Free &amp; Paid Plans:</strong> MIC Cloud offers a Free starter tier and optional paid monthly subscriptions (<strong>Pro</strong> at $9/mo or ₦15,000/mo and <strong>Agency</strong> at $29/mo or ₦45,000/mo). Self-hosted Docker deployments remain free to run on your own infrastructure.</li>
+          <li><strong>Free &amp; Paid Plans:</strong> MIC offers a Free starter tier and optional paid monthly subscriptions (<strong>Pro</strong> at $9/mo or ₦15,000/mo and <strong>Agency</strong> at $29/mo or ₦45,000/mo).</li>
           <li><strong>Billing &amp; Cancellation:</strong> Paid subscriptions renew monthly through our third-party payment partners (such as Paystack). You may cancel at any time before your next billing date; cancelled accounts revert cleanly to the Free tier without deleting your stored cost ledger.</li>
           <li><strong>Refund Policy:</strong> If you were charged in error or are unsatisfied within <strong>7 days</strong> of a first-time subscription charge, email{' '}
             <a href="mailto:myincurredcost@gmail.com" className="mono" style={{ textDecoration: 'underline' }}>
