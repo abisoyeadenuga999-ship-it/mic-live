@@ -216,6 +216,8 @@ export const api = {
     request(`/api/admin/migrations/${id}/messages`, { method: 'POST', body: JSON.stringify({ message }) }),
   adminUpdateMigrationThread: (id, payload) =>
     request(`/api/admin/migrations/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  adminWipeMigrationVault: (id) =>
+    request(`/api/admin/migrations/${id}/vault`, { method: 'DELETE' }),
 
   // AI-7, AI-8 & AI-9: Multi-Currency FX Rates, Proactive Spike/Digest Alerts & Billing Plan
   getCurrencyRates: () => request('/api/currency/rates'),
@@ -263,6 +265,10 @@ export const api = {
   getMigrationThread: (id) => request(`/api/migrations/${id}`),
   postMigrationMessage: (id, message) =>
     request(`/api/migrations/${id}/messages`, { method: 'POST', body: JSON.stringify({ message }) }),
+  updateMigrationVault: (id, vault_credentials) =>
+    request(`/api/migrations/${id}/vault`, { method: 'PUT', body: JSON.stringify({ vault_credentials }) }),
+  wipeMigrationVault: (id) =>
+    request(`/api/migrations/${id}/vault`, { method: 'DELETE' }),
 
   sendEventWithKey: async (siteKey, payload) => {
     let res;

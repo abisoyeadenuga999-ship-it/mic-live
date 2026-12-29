@@ -498,22 +498,38 @@ CREATE INDEX IF NOT EXISTS idx_uptime_incidents_open ON uptime_incidents(monitor
 
 -- 21. Private 1-on-1 Zero-Downtime Migration & Server Help Chat (Ps6 #9 / Ps-9)
 CREATE TABLE IF NOT EXISTS migration_threads (
-    id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id           uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    subject           text NOT NULL,
-    site_name         text NOT NULL DEFAULT '',
-    current_platform  text NOT NULL DEFAULT '',
-    target_platform   text NOT NULL DEFAULT '',
-    current_spend     text NOT NULL DEFAULT '',
-    estimated_savings text NOT NULL DEFAULT '',
-    status            text NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'quoted', 'in_progress', 'completed', 'closed')),
-    quote_display     text NOT NULL DEFAULT '',
-    payment_url       text NOT NULL DEFAULT '',
-    unread_by_admin   boolean NOT NULL DEFAULT true,
-    unread_by_user    boolean NOT NULL DEFAULT false,
-    last_message_at   timestamptz NOT NULL DEFAULT now(),
-    created_at        timestamptz NOT NULL DEFAULT now()
+    id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id             uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    subject             text NOT NULL,
+    site_name           text NOT NULL DEFAULT '',
+    current_platform    text NOT NULL DEFAULT '',
+    target_platform     text NOT NULL DEFAULT '',
+    current_spend       text NOT NULL DEFAULT '',
+    estimated_savings   text NOT NULL DEFAULT '',
+    source_type         text NOT NULL DEFAULT 'aws_cloud',
+    dns_provider        text NOT NULL DEFAULT 'cloudflare',
+    preserve_mx         boolean NOT NULL DEFAULT true,
+    repo_or_backup_url  text NOT NULL DEFAULT '',
+    handoff_checklist   text NOT NULL DEFAULT '',
+    vault_ciphertext    text NOT NULL DEFAULT '',
+    vault_updated_at    timestamptz,
+    authorized_by_owner boolean NOT NULL DEFAULT false,
+    status              text NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'quoted', 'in_progress', 'completed', 'closed')),
+    quote_display       text NOT NULL DEFAULT '',
+    payment_url         text NOT NULL DEFAULT '',
+    unread_by_admin     boolean NOT NULL DEFAULT true,
+    unread_by_user      boolean NOT NULL DEFAULT false,
+    last_message_at     timestamptz NOT NULL DEFAULT now(),
+    created_at          timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE migration_threads ADD COLUMN IF NOT EXISTS source_type text NOT NULL DEFAULT 'aws_cloud';
+ALTER TABLE migration_threads ADD COLUMN IF NOT EXISTS dns_provider text NOT NULL DEFAULT 'cloudflare';
+ALTER TABLE migration_threads ADD COLUMN IF NOT EXISTS preserve_mx boolean NOT NULL DEFAULT true;
+ALTER TABLE migration_threads ADD COLUMN IF NOT EXISTS repo_or_backup_url text NOT NULL DEFAULT '';
+ALTER TABLE migration_threads ADD COLUMN IF NOT EXISTS handoff_checklist text NOT NULL DEFAULT '';
+ALTER TABLE migration_threads ADD COLUMN IF NOT EXISTS vault_ciphertext text NOT NULL DEFAULT '';
+ALTER TABLE migration_threads ADD COLUMN IF NOT EXISTS vault_updated_at timestamptz;
+ALTER TABLE migration_threads ADD COLUMN IF NOT EXISTS authorized_by_owner boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_migration_threads_user ON migration_threads(user_id, last_message_at DESC);
 CREATE INDEX IF NOT EXISTS idx_migration_threads_admin ON migration_threads(unread_by_admin DESC, last_message_at DESC);
 

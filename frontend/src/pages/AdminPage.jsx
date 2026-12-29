@@ -33,6 +33,7 @@ export function AdminConsoleScreen({ user }) {
   const [migMessages, setMigMessages] = useState([]);
   const [migReply, setMigReply] = useState('');
   const [migMeta, setMigMeta] = useState({ status: 'open', quote_display: '', payment_url: '' });
+  const [revealVault, setRevealVault] = useState(false);
 
   const loadAdmin = useCallback(async () => {
     setLoading(true);
@@ -58,6 +59,7 @@ export function AdminConsoleScreen({ user }) {
 
   const loadAdminMigThread = useCallback(async (threadId) => {
     if (!threadId) return;
+    setRevealVault(false);
     try {
       const res = await api.adminGetMigrationThread(threadId);
       if (res.thread) {
@@ -214,8 +216,38 @@ export function AdminConsoleScreen({ user }) {
     setMessage('');
     try {
       const updated = await api.adminUpdateMigrationThread(activeMigId, migMeta);
-      setActiveMig((prev) => (prev ? { ...prev, ...updated } : prev));
-      setMessage('Updated migration thread status & official quote.');
+      setActiveMig((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...updated,
+              ...(updated.vault_wiped ? { has_vault: false, vault_plaintext: '' } : {})
+            }
+          : prev
+      );
+      setMessage(
+        updated.vault_wiped
+          ? 'Updated migration status & automatically wiped temporary Encrypted Vault credentials.'
+          : 'Updated migration thread status & official quote.'
+      );
+      await loadAdmin();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function handleAdminWipeVault() {
+    if (!activeMigId) return;
+    setBusy('mig-wipe');
+    setError('');
+    setMessage('');
+    try {
+      await api.adminWipeMigrationVault(activeMigId);
+      setRevealVault(false);
+      setActiveMig((prev) => (prev ? { ...prev, has_vault: false, vault_plaintext: '' } : prev));
+      setMessage('Permanently wiped temporary Encrypted Vault credentials for this thread.');
       await loadAdmin();
     } catch (err) {
       setError(err.message);
@@ -367,6 +399,75 @@ export function AdminConsoleScreen({ user }) {
                     {activeMig.site_name ? ` · Site: ${activeMig.site_name}` : ''}
                     {activeMig.estimated_savings ? ` · Est. Save: ~${activeMig.estimated_savings}/mo` : ''}
                   </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', fontSize: 11.5 }}>
+                    {activeMig.source_type && <span className="tag mono">SRC: {activeMig.source_type}</span>}
+                    {activeMig.dns_provider && <span className="tag mono">DNS: {activeMig.dns_provider.toUpperCase()}</span>}
+                    <span className="tag">{activeMig.preserve_mx ? 'Preserve MX Email: YES' : 'Preserve MX: NO'}</span>
+                    {activeMig.authorized_by_owner && <span className="tag tag-ok">Owner Authorized ✓</span>}
+                    {activeMig.repo_or_backup_url && (
+                      <a
+                        href={activeMig.repo_or_backup_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="tag mono"
+                        style={{ textDecoration: 'underline' }}
+                      >
+                        Open Repo / Backup &rarr;
+                      </a>
+                    )}
+                  </div>
+                  {activeMig.handoff_checklist && (
+                    <div className="field-hint">Handoff: {activeMig.handoff_checklist}</div>
+                  )}
+                  {activeMig.has_vault && (
+                    <div
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 6,
+                        border: '1px solid var(--line-strong)',
+                        background: 'var(--surface)'
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 12 }}>AES-256 Temporary Access Vault Attached</strong>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-outline btn-sm"
+                            style={{ height: 24, fontSize: 11 }}
+                            onClick={() => setRevealVault((v) => !v)}
+                          >
+                            {revealVault ? 'Hide Secrets' : 'Reveal Vault'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            style={{ height: 24, fontSize: 11 }}
+                            disabled={busy === 'mig-wipe'}
+                            onClick={handleAdminWipeVault}
+                          >
+                            Wipe Vault Now
+                          </button>
+                        </div>
+                      </div>
+                      {revealVault && (
+                        <pre
+                          className="mono"
+                          style={{
+                            margin: '8px 0 0',
+                            padding: 8,
+                            borderRadius: 4,
+                            background: 'var(--surface-2)',
+                            fontSize: 11.5,
+                            whiteSpace: 'pre-wrap',
+                            wordBreak: 'break-all'
+                          }}
+                        >
+                          {activeMig.vault_plaintext || '(Empty)'}
+                        </pre>
+                      )}
+                    </div>
+                  )}
                   <div className="form-grid-3">
                     <select
                       aria-label="Migration status"

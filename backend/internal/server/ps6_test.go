@@ -593,8 +593,12 @@ func TestPartnerLinksAndHybridGeminiAssistant(t *testing.T) {
 		AnnualSavings:    ratFromStr("869.16"),
 	}
 	capReply := answerAssistantQuestion("can u answer any question", snap)
-	if !strings.Contains(capReply.Answer, "Ask MIC") || strings.Contains(capReply.Answer, "2026-12 Ledger Summary") {
-		t.Fatalf("expected capability explanation instead of raw summary dump, got %q", capReply.Answer)
+	if !strings.Contains(capReply.Answer, "MIC Support") || strings.Contains(capReply.Answer, "Ask MIC") || strings.Contains(capReply.Answer, "2026-12 Ledger Summary") {
+		t.Fatalf("expected MIC Support capability explanation (no 'Ask MIC' or raw summary dump), got %q", capReply.Answer)
+	}
+	fbReply := answerAssistantQuestion("random offline question xyz", snap)
+	if strings.Contains(fbReply.Answer, "Render Environment") || strings.Contains(fbReply.Answer, "Ask MIC") {
+		t.Fatalf("fallback must never leak internal Render Environment instructions or 'Ask MIC': %q", fbReply.Answer)
 	}
 
 	// 3. Hybrid Layer-2 Gemini AI roundtrip via MIC_API_KEY + Free daily quota fallback (in-memory RoundTripper, zero sockets)
@@ -701,5 +705,27 @@ func TestMigrationChatValidationAndSecretGuard(t *testing.T) {
 		if _, err := validateMigrationPaymentURL(badURL); err == nil {
 			t.Fatalf("expected unsafe payment URL %q to be rejected", badURL)
 		}
+	}
+
+	// AES-256-GCM Auto-Wiping Temporary Access Vault encryption, nonce randomness & tamper detection
+	t.Setenv("JWT_SECRET", "test-vault-secret-key-999")
+	sampleVault := "WP Admin: https://myshop.com/wp-admin\nTemp User: mic_migrator\nTemp Pass: Tr9!xQ2#mP"
+	c1, err := encryptMigrationVault(sampleVault)
+	if err != nil || !strings.HasPrefix(c1, "v1:") || strings.Contains(c1, "Tr9!xQ2#mP") {
+		t.Fatalf("unexpected vault ciphertext: c1=%q err=%v", c1, err)
+	}
+	c2, err := encryptMigrationVault(sampleVault)
+	if err != nil || c1 == c2 {
+		t.Fatalf("expected unique random GCM nonce per encryption")
+	}
+	dec, err := decryptMigrationVault(c1)
+	if err != nil || dec != sampleVault {
+		t.Fatalf("decryptMigrationVault mismatch: got (%q, %v), want %q", dec, err, sampleVault)
+	}
+	if _, err := decryptMigrationVault(c1 + "tamper"); err == nil {
+		t.Fatalf("expected tampered AES-GCM vault ciphertext to fail authentication")
+	}
+	if normalizeSourceType("CPANEL_WP") != "cpanel_wp" || normalizeDNSProvider("GODADDY") != "godaddy" {
+		t.Fatalf("unexpected source/dns normalizer output")
 	}
 }

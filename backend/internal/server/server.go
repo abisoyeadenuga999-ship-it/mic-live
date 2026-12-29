@@ -383,6 +383,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/admin/migrations/{id}", s.requireAdmin(s.handleAdminGetMigrationThread))
 	s.mux.HandleFunc("POST /api/admin/migrations/{id}/messages", s.requireAdmin(s.handleAdminPostMigrationMessage))
 	s.mux.HandleFunc("PATCH /api/admin/migrations/{id}", s.requireAdmin(s.handleAdminUpdateMigrationThread))
+	s.mux.HandleFunc("DELETE /api/admin/migrations/{id}/vault", s.requireAdmin(s.handleAdminWipeMigrationVault))
 
 	// Ps6 #2: Live Active Visitors & Cost-per-Visitor (pulse.js)
 	s.mux.HandleFunc("GET /pulse.js", s.handlePulseScript)
@@ -406,6 +407,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/migrations", s.requireUser(s.handleCreateMigrationThread))
 	s.mux.HandleFunc("GET /api/migrations/{id}", s.requireUser(s.handleGetMigrationThread))
 	s.mux.HandleFunc("POST /api/migrations/{id}/messages", s.requireUser(s.handlePostMigrationUserMessage))
+	s.mux.HandleFunc("PUT /api/migrations/{id}/vault", s.requireUser(s.handlePutMigrationUserVault))
+	s.mux.HandleFunc("DELETE /api/migrations/{id}/vault", s.requireUser(s.handleWipeMigrationUserVault))
 
 	// AI-7, AI-8 & AI-9: Multi-Currency FX, Proactive Spike/Digest Alerts & Freemium Plan Engine + Signed Payment Webhooks
 	s.mux.HandleFunc("GET /api/currency/rates", s.handleCurrencyRates)

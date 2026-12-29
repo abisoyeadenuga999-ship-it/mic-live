@@ -17,7 +17,7 @@ export function AssistantWidget({ navigate }) {
     {
       role: 'assistant',
       answer:
-        'Ask me anything about your live MIC ledger or cloud stack — monthly spend, unused cost leaks, AWS/EKS/VPS teardown steps, custom domains, or cheaper hosting platforms.',
+        "Hi! I'm MIC Support. Ask me anything about your live ledger, cloud bills, unused cost leaks, AWS/EKS/VPS teardown steps, custom domains, or server migrations.",
       highlights: [],
       quick_links: [],
       follow_ups: STARTER_PROMPTS
@@ -83,21 +83,21 @@ export function AssistantWidget({ navigate }) {
   return (
     <>
       {open && (
-        <section className="asst-panel" role="dialog" aria-label="Ask MIC Assistant">
+        <section className="asst-panel" role="dialog" aria-label="MIC Support">
           <div className="asst-head">
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <strong style={{ fontSize: 13.5 }}>Ask MI<span className="brand-c-red">C</span></strong>
-                <span className="tag tag-ok" style={{ fontSize: 10, padding: '1px 6px' }}>HYBRID AI</span>
+                <strong style={{ fontSize: 13.5 }}>MI<span className="brand-c-red">C</span> Support</strong>
+                <span className="tag tag-ok" style={{ fontSize: 10, padding: '1px 6px' }}>LIVE AI</span>
               </div>
               <div className="field-hint" style={{ marginTop: 1 }}>
-                Live ledger math + Cloud &amp; FinOps AI
+                Cloud, Hosting &amp; Ledger Support
               </div>
             </div>
             <button
               type="button"
               className="btn-icon"
-              aria-label="Close Ask MIC"
+              aria-label="Close MIC Support"
               onClick={() => setOpen(false)}
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -187,13 +187,13 @@ export function AssistantWidget({ navigate }) {
         type="button"
         className="asst-fab"
         aria-expanded={open}
-        aria-label={open ? 'Close Ask MIC Assistant' : 'Open Ask MIC Assistant'}
+        aria-label={open ? 'Close MIC Support' : 'Open MIC Support'}
         onClick={() => setOpen((v) => !v)}
       >
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
         </svg>
-        <span>Ask MIC</span>
+        <span>MIC Support</span>
       </button>
     </>
   );

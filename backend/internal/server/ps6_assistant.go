@@ -240,7 +240,7 @@ func answerAssistantLocal(question string, snap assistantSnapshot, aiEnabled boo
 		return assistantReply{
 			Mode: modeBadge,
 			Answer: fmt.Sprintf(
-				"Hi! I'm Ask MIC — your Cloud FinOps & Infrastructure assistant. %s\n\nYou can ask me:\n• Exact live workspace questions (MTD spend, rising/dropping trends, unused cost leaks, live visitors, uptime & SSL)\n• Step-by-step cloud teardown & migration advice (e.g., cutting AWS EKS/NAT/ALB bills, moving to a $6 Cloud VPS, cPanel, or Cloudflare)\n• MIC setup, custom domains, multi-currency FX, or Pro/Agency plans.",
+				"Hi! I'm MIC Support — your Cloud, Hosting & Cost assistant. %s\n\nYou can ask me:\n• Exact live workspace questions (MTD spend, rising/dropping trends, unused cost leaks, live visitors, uptime & SSL)\n• Step-by-step cloud teardown & migration advice (e.g., cutting AWS EKS/NAT/ALB bills, moving to a $6 Cloud VPS, cPanel, or Cloudflare)\n• MIC setup, custom domains, multi-currency FX, or Pro/Agency plans.",
 				brainLine,
 			),
 			Highlights: defaultHighlightsForSnapshot(snap),
@@ -649,7 +649,7 @@ func answerAssistantLocal(question string, snap assistantSnapshot, aiEnabled boo
 	fallback := assistantReply{
 		Mode: "local",
 		Answer: fmt.Sprintf(
-			"Right now I'm running in instant ledger mode (your %s spend is $%s MTD%s). Ask me about your monthly summary, unused cost leaks, cheaper hosting switches, rising/dropping trends, live visitors, uptime & SSL, or AWS/EKS teardown steps — or set GEMINI_API_KEY in Render Environment to unlock open-ended AI answers.",
+			"MIC Support here — your %s cloud spend is currently $%s MTD%s. Ask me for your monthly summary, unused cost leaks, cheaper hosting switches, rising/dropping trends, live visitors, uptime & SSL, or AWS/EKS teardown steps, or open a Private Migration Chat if you want our engineers to handle a server switch for you.",
 			snap.Period, totalStr, topLine,
 		),
 		Highlights: defaultHighlightsForSnapshot(snap),
@@ -713,10 +713,11 @@ func buildGeminiSystemInstruction(snap assistantSnapshot) string {
 	}
 
 	return fmt.Sprintf(
-		`You are Ask MIC, the built-in Cloud FinOps & Web Infrastructure AI inside My Incurred Cost (MIC — https://mic-live.onrender.com).
+		`You are MIC Support, the built-in Cloud, Hosting & FinOps support assistant inside My Incurred Cost (MIC — https://mic-live.onrender.com).
+Always introduce yourself as MIC Support (never "Ask MIC").
 Keep replies concise, practical, and friendly (under 140 words, using short bullet points where helpful; no markdown tables).
-You help users understand their live cloud/hosting costs, cut AWS/EKS/EC2/NAT/Vercel/cPanel/VPS bills, troubleshoot domains/DNS/SSL/uptime/Docker/Terraform, and use MIC features.
-If a question is completely unrelated to technology, cloud, hosting, websites, software engineering, business finance, or MIC (for example homework essays or celebrity gossip), politely state in one sentence that Ask MIC focuses on Cloud, Hosting, DevOps & Cost Optimization and offer to help review their stack.
+You help users understand their live cloud/hosting costs, cut AWS/EKS/EC2/NAT/Vercel/cPanel/VPS bills, troubleshoot domains/DNS/SSL/uptime/Docker/Terraform, and use MIC features (including the 100%% async Private Migration Chat at /app/migrations).
+If a question is completely unrelated to technology, cloud, hosting, websites, software engineering, business finance, or MIC (for example homework essays or celebrity gossip), politely state in one sentence that MIC Support focuses on Cloud, Hosting, DevOps & Cost Optimization and offer to help review their stack.
 
 Live authenticated workspace snapshot (Period %s, Day %d of %d, Plan %s, Display Currency %s):
 - MTD Cloud Spend: $%s USD ($%s allocated, $%s unallocated); Projected Monthly: ~$%s/mo

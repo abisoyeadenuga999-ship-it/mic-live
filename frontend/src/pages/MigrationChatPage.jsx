@@ -10,6 +10,81 @@ const STATUS_META = {
   closed: { label: 'CLOSED', cls: '' }
 };
 
+const SOURCE_GUIDES = {
+  aws_cloud: {
+    label: 'AWS (EC2 / EKS / RDS / S3)',
+    steps: [
+      'GitHub / GitLab Code: Open Repo -> Settings -> Collaborators -> Invite myincurredcost@gmail.com (Read access).',
+      'Database & App Env: Put temporary DB connection URL + required production .env variables inside the Encrypted Auto-Wiping Vault below (never in normal chat).',
+      'Avoid 2FA Lockouts: Do NOT send your root AWS password — if AWS console inspection is needed, create a temporary IAM user without SMS MFA and place it in the Encrypted Vault.'
+    ]
+  },
+  cpanel_wp: {
+    label: 'cPanel / WordPress / Shared Hosting',
+    steps: [
+      'Option A (Fastest — Zero Login Needed): In cPanel -> Backup Wizard -> Full Backup, upload to Google Drive/Dropbox, and paste the link in "Repo or Backup URL" below.',
+      'Option B (Direct Move): Create a temporary WordPress Admin user or temporary cPanel login with 2FA turned OFF, and put the URL + login inside the Encrypted Auto-Wiping Vault.',
+      'Keep your personal email password private — we never need access to your Gmail/Outlook.'
+    ]
+  },
+  vercel_paas: {
+    label: 'Vercel / Render / Railway / Netlify',
+    steps: [
+      'Code Repository: Invite myincurredcost@gmail.com as a Read Collaborator on your GitHub/GitLab repository.',
+      'Runtime Variables: Paste your app’s non-local .env key/values + database export URL inside the Encrypted Auto-Wiping Vault below.',
+      'Leave your current deployment active — we build and verify your new server first before switching DNS.'
+    ]
+  },
+  vps_docker: {
+    label: 'Linux VPS / DigitalOcean / Docker',
+    steps: [
+      'Invite myincurredcost@gmail.com to your GitHub repo or Docker image registry if applicable.',
+      'Create a temporary SSH user (password or key auth without phone OTP) and drop the Server IP + temp login + .env notes inside the Encrypted Auto-Wiping Vault.',
+      'Keep the old VPS running until we confirm DNS propagation is complete.'
+    ]
+  },
+  other: {
+    label: 'Other Host / Custom Setup',
+    steps: [
+      'Invite myincurredcost@gmail.com as a Collaborator/Team Member wherever your host supports multi-user access (avoids 2FA blocks while you are offline).',
+      'If a temporary login or database dump is required, place it inside the Encrypted Auto-Wiping Vault below with 2FA disabled on that temporary user.',
+      'Keep your current site running — we switch DNS only after verifying the new server.'
+    ]
+  }
+};
+
+const DNS_GUIDES = {
+  cloudflare: {
+    label: 'Cloudflare DNS',
+    how: 'Cloudflare Dashboard -> Manage Account -> Members -> Invite -> enter myincurredcost@gmail.com with Domain DNS permission (zero password or 2FA code needed).'
+  },
+  namecheap: {
+    label: 'Namecheap',
+    how: 'Namecheap -> Domain List -> Manage -> Sharing & Transfer -> Add New User -> enter myincurredcost@gmail.com with Manage Domain DNS.'
+  },
+  godaddy: {
+    label: 'GoDaddy',
+    how: 'GoDaddy -> Account Settings -> Delegate Access -> Invite to Access -> enter myincurredcost@gmail.com with Domains Only access.'
+  },
+  go54: {
+    label: 'GO54 / Whogohost',
+    how: 'GO54 Client Area -> Top-Right Account -> User Management -> Invite New User -> enter myincurredcost@gmail.com with Manage Domains & Services.'
+  },
+  other: {
+    label: 'Other Domain Registrar',
+    how: 'Lower your A / CNAME record TTL to 300 seconds, then either invite myincurredcost@gmail.com as a DNS Delegate or put a temporary 2FA-free DNS login in the Encrypted Vault.'
+  }
+};
+
+function inferSourceType(currentPlatform) {
+  const low = String(currentPlatform || '').toLowerCase();
+  if (low.includes('cpanel') || low.includes('wordpress')) return 'cpanel_wp';
+  if (low.includes('vercel') || low.includes('render') || low.includes('netlify')) return 'vercel_paas';
+  if (low.includes('vps') || low.includes('docker')) return 'vps_docker';
+  if (low.includes('aws') || low.includes('eks') || low.includes('ec2')) return 'aws_cloud';
+  return 'aws_cloud';
+}
+
 function fmtTime(iso) {
   if (!iso) return '';
   return new Date(iso).toLocaleString(undefined, {
@@ -22,19 +97,16 @@ function fmtTime(iso) {
 
 function partnerHostLinkForTarget(targetPlatform) {
   const low = String(targetPlatform || '').toLowerCase();
-  if (low.includes('vps') || low.includes('docker')) {
-    return {
-      url: 'https://whogohost.com/hosting/vps/?aff=14129',
-      label: 'Order Recommended Linux VPS'
-    };
-  }
   if (low.includes('cpanel') || low.includes('shared') || low.includes('wordpress')) {
     return {
       url: 'https://whogohost.com/hosting/web-hosting?aff=14129',
-      label: 'Order Recommended cPanel Hosting'
+      label: 'Order Target cPanel Hosting'
     };
   }
-  return null;
+  return {
+    url: 'https://whogohost.com/hosting/vps/?aff=14129',
+    label: 'Order Target Linux VPS'
+  };
 }
 
 export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread, navigate }) {
@@ -50,15 +122,26 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
     subject: '',
     site_name: '',
     current_platform: '',
-    target_platform: 'Cloud VPS ($6/mo)',
+    target_platform: 'Cloud VPS ($6-$12/mo)',
     current_spend: '',
     estimated_savings: '',
+    source_type: 'aws_cloud',
+    dns_provider: 'cloudflare',
+    preserve_mx: true,
+    repo_or_backup_url: '',
+    check_target_ordered: false,
+    check_dns_invited: false,
+    vault_credentials: '',
+    authorized: false,
     message: ''
   });
 
   const [replyText, setReplyText] = useState('');
+  const [vaultDraft, setVaultDraft] = useState('');
+  const [showVaultUpdate, setShowVaultUpdate] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const endRef = useRef(null);
 
   const loadList = useCallback(async (selectFirstIfEmpty = true) => {
@@ -107,19 +190,23 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
     if (!prefill) return;
     const site = prefill.site_name || '';
     const curr = prefill.current_platform || 'Current Cloud Host';
-    const targ = prefill.target_platform || 'Cloud VPS ($6/mo)';
+    const targ = prefill.target_platform || 'Cloud VPS ($6-$12/mo)';
     const spend = prefill.current_spend || '';
     const sav = prefill.estimated_savings || '';
     const note = prefill.workload_note ? ` (${prefill.workload_note})` : '';
-    setForm({
+    const spendPart = spend ? ` (${spend})` : '';
+    const savPart = sav ? ` (saving ~${sav}/mo)` : '';
+    setForm((prev) => ({
+      ...prev,
       subject: site ? `Zero-Downtime Migration: ${site} (${curr} -> ${targ})` : `Zero-Downtime Migration to ${targ}`,
       site_name: site,
       current_platform: curr,
       target_platform: targ,
       current_spend: spend,
       estimated_savings: sav,
-      message: `Hi MIC team, I want to move ${site || 'my workload'} from ${curr}${spend ? ` (${spend})` : ''} to ${targ}${sav ? ` to save ~${sav}/mo` : ''}${note} with zero downtime. Could you share the steps and a one-time migration quote?`
-    });
+      source_type: inferSourceType(curr),
+      message: `Hi MIC Support, please migrate ${site || 'my workload'} from ${curr}${spendPart} to ${targ}${savPart}${note} asynchronously with zero downtime. I have included my handoff details below.`
+    }));
     setShowNewForm(true);
     if (onConsumePrefill) onConsumePrefill();
   }, [prefill, onConsumePrefill]);
@@ -149,10 +236,36 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
   async function handleCreateThread(e) {
     e.preventDefault();
     if (busy || !form.message.trim()) return;
+    if (!form.authorized) {
+      setError('Please check the ownership & async DNS cutover authorization box before submitting.');
+      return;
+    }
     setBusy(true);
     setError('');
+    setNotice('');
     try {
-      const created = await api.createMigration(form);
+      const checklistItems = [];
+      if (form.check_target_ordered) checklistItems.push('Target host ordered & collaborator invited');
+      if (form.check_dns_invited) checklistItems.push('DNS / Repo delegate invite sent');
+      if (form.vault_credentials.trim()) checklistItems.push('Encrypted vault attached');
+      const payload = {
+        subject: form.subject,
+        site_name: form.site_name,
+        current_platform: form.current_platform,
+        target_platform: form.target_platform,
+        current_spend: form.current_spend,
+        estimated_savings: form.estimated_savings,
+        source_type: form.source_type,
+        dns_provider: form.dns_provider,
+        preserve_mx: form.preserve_mx,
+        repo_or_backup_url: form.repo_or_backup_url,
+        handoff_checklist: checklistItems.join(' · ') || 'Submitted for initial quote',
+        vault_credentials: form.vault_credentials,
+        authorized: form.authorized,
+        message: form.message
+      };
+      const created = await api.createMigration(payload);
+      setForm((p) => ({ ...p, vault_credentials: '' }));
       setShowNewForm(false);
       await loadList(false);
       if (created?.thread_id) {
@@ -184,6 +297,44 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
     }
   }
 
+  async function handleSaveVaultUpdate(e) {
+    e.preventDefault();
+    if (!activeId || !vaultDraft.trim() || busy) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await api.updateMigrationVault(activeId, vaultDraft);
+      setVaultDraft('');
+      setShowVaultUpdate(false);
+      setNotice('Temporary credentials encrypted with AES-256 (auto-wipes on completion or after 72h).');
+      await loadActiveThread(activeId, false);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleWipeVaultNow() {
+    if (!activeId || busy) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await api.wipeMigrationVault(activeId);
+      setNotice('Temporary credentials permanently wiped from the Encrypted Vault.');
+      await loadActiveThread(activeId, false);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const srcGuide = SOURCE_GUIDES[form.source_type] || SOURCE_GUIDES.aws_cloud;
+  const dnsGuide = DNS_GUIDES[form.dns_provider] || DNS_GUIDES.cloudflare;
+  const formTargetHost = partnerHostLinkForTarget(form.target_platform);
   const hostShortcut = activeThread ? partnerHostLinkForTarget(activeThread.target_platform) : null;
   const statusInfo = STATUS_META[activeThread?.status] || STATUS_META.open;
 
@@ -193,7 +344,7 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
         <div>
           <h1 className="page-title">Private Migration &amp; Server Chat</h1>
           <div className="page-sub">
-            1-on-1 private chat with MIC Cloud Engineering for zero-downtime server switches, AWS teardowns, and DNS/SSL cutovers.
+            100% asynchronous &amp; private — send all details in one submission so MIC Support can migrate your server/domain even while you&apos;re offline.
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -209,6 +360,7 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
             className="btn btn-sm"
             onClick={() => {
               setError('');
+              setNotice('');
               setShowNewForm((v) => !v);
             }}
           >
@@ -218,14 +370,15 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
       </div>
 
       {error && <div className="banner-err" role="alert">{error}</div>}
+      {notice && <div className="banner-ok" role="status">{notice}</div>}
 
       {showNewForm ? (
         <div className="sheet">
           <div className="sheet-head">
             <div>
-              <h2 className="sheet-title">Start a Private Zero-Downtime Migration Chat</h2>
+              <h2 className="sheet-title">All-At-Once Async Migration Handoff</h2>
               <div className="field-hint">
-                Only you and MIC Cloud Engineering can view this thread. Never paste raw passwords or API keys — we use collaborator invites or screen-share.
+                No calls, no meetings, and no screen-sharing required. Follow the quick platform guide below so our engineers can complete everything without 2FA lockouts while you&apos;re offline.
               </div>
             </div>
           </div>
@@ -255,20 +408,22 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
               </div>
             </div>
 
-            <div className="form-grid-2">
+            <div className="form-grid-3">
               <div className="field">
-                <label htmlFor="mig-curr">Current Host / Cloud</label>
-                <input
-                  id="mig-curr"
-                  type="text"
-                  className="input"
-                  placeholder="e.g. AWS (EC2 / EKS / RDS), Vercel, GoDaddy..."
-                  value={form.current_platform}
-                  onChange={(e) => setForm((p) => ({ ...p, current_platform: e.target.value }))}
-                />
+                <label htmlFor="mig-srctype">1. Current Stack Type</label>
+                <select
+                  id="mig-srctype"
+                  className="select"
+                  value={form.source_type}
+                  onChange={(e) => setForm((p) => ({ ...p, source_type: e.target.value }))}
+                >
+                  {Object.entries(SOURCE_GUIDES).map(([k, v]) => (
+                    <option key={k} value={k}>{v.label}</option>
+                  ))}
+                </select>
               </div>
               <div className="field">
-                <label htmlFor="mig-targ">Target Host You Want</label>
+                <label htmlFor="mig-targ">2. Target Host You Want</label>
                 <select
                   id="mig-targ"
                   className="select"
@@ -282,11 +437,86 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
                   <option value="Recommend Best Option">Not sure — recommend the cheapest reliable setup</option>
                 </select>
               </div>
+              <div className="field">
+                <label htmlFor="mig-dns">3. Domain / DNS Registrar</label>
+                <select
+                  id="mig-dns"
+                  className="select"
+                  value={form.dns_provider}
+                  onChange={(e) => setForm((p) => ({ ...p, dns_provider: e.target.value }))}
+                >
+                  {Object.entries(DNS_GUIDES).map(([k, v]) => (
+                    <option key={k} value={k}>{v.label}</option>
+                  ))}
+                </select>
+              </div>
             </div>
 
-            <div className="form-grid-2">
+            {/* Dynamic Step-by-Step Instructions Panel */}
+            <div
+              style={{
+                marginBottom: 16,
+                padding: '14px 16px',
+                borderRadius: 8,
+                border: '1px solid var(--line)',
+                background: 'var(--surface-2)',
+                display: 'grid',
+                gap: 10
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <strong style={{ fontSize: 13.5 }}>
+                  Step-by-Step Handoff Guide ({srcGuide.label} &rarr; {form.target_platform})
+                </strong>
+                <a
+                  href={formTargetHost.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-outline btn-sm"
+                  style={{ height: 28, fontSize: 12, textDecoration: 'none' }}
+                >
+                  {formTargetHost.label} &rarr;
+                </a>
+              </div>
+
+              <div style={{ fontSize: 12.5, color: 'var(--ink-2)', display: 'grid', gap: 6 }}>
+                <div>
+                  <strong style={{ color: 'var(--ink)' }}>A. Source Stack ({srcGuide.label}):</strong>
+                  <ol style={{ margin: '4px 0 0', paddingLeft: 18, display: 'grid', gap: 3 }}>
+                    {srcGuide.steps.map((s, idx) => (
+                      <li key={idx}>{s}</li>
+                    ))}
+                  </ol>
+                </div>
+
+                <div>
+                  <strong style={{ color: 'var(--ink)' }}>B. New Target Server (Keep Billing in Your Own Name):</strong>{' '}
+                  Order your target plan using <strong>{formTargetHost.label}</strong> above, then inside GO54 click{' '}
+                  <span className="mono">Account &rarr; User Management &rarr; Invite New User &rarr; myincurredcost@gmail.com</span>{' '}
+                  so we can deploy onto it immediately without needing your card or 2FA code.
+                </div>
+
+                <div>
+                  <strong style={{ color: 'var(--ink)' }}>C. Zero-Downtime DNS Cutover ({dnsGuide.label}):</strong>{' '}
+                  {dnsGuide.how}
+                </div>
+              </div>
+            </div>
+
+            <div className="form-grid-3">
               <div className="field">
-                <label htmlFor="mig-spend">Current Monthly Spend (Optional)</label>
+                <label htmlFor="mig-curr">Current Host Name (Optional)</label>
+                <input
+                  id="mig-curr"
+                  type="text"
+                  className="input"
+                  placeholder="e.g. AWS eu-west-1, Vercel Pro..."
+                  value={form.current_platform}
+                  onChange={(e) => setForm((p) => ({ ...p, current_platform: e.target.value }))}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="mig-spend">Current Monthly Spend</label>
                 <input
                   id="mig-spend"
                   type="text"
@@ -297,31 +527,115 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
                 />
               </div>
               <div className="field">
-                <label htmlFor="mig-sav">Estimated Monthly Savings (Optional)</label>
+                <label htmlFor="mig-repo">GitHub Repo or Backup Link (HTTPS)</label>
                 <input
-                  id="mig-sav"
-                  type="text"
+                  id="mig-repo"
+                  type="url"
                   className="input mono"
-                  placeholder="e.g. $72/mo"
-                  value={form.estimated_savings}
-                  onChange={(e) => setForm((p) => ({ ...p, estimated_savings: e.target.value }))}
+                  placeholder="https://github.com/org/repo or backup URL"
+                  value={form.repo_or_backup_url}
+                  onChange={(e) => setForm((p) => ({ ...p, repo_or_backup_url: e.target.value }))}
                 />
               </div>
             </div>
 
+            <div
+              style={{
+                marginBottom: 16,
+                padding: '12px 14px',
+                borderRadius: 8,
+                border: '1px solid var(--line)',
+                display: 'grid',
+                gap: 8,
+                fontSize: 13
+              }}
+            >
+              <strong style={{ fontSize: 12.5, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--ink-2)' }}>
+                Quick Handoff Status (Check Any You Already Completed)
+              </strong>
+              <label style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={form.preserve_mx}
+                  onChange={(e) => setForm((p) => ({ ...p, preserve_mx: e.target.checked }))}
+                />
+                <span>Keep my existing business email (<strong>MX records</strong>) untouched during DNS switch</span>
+              </label>
+              <label style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={form.check_target_ordered}
+                  onChange={(e) => setForm((p) => ({ ...p, check_target_ordered: e.target.checked }))}
+                />
+                <span>I already ordered my target server &amp; invited <span className="mono">myincurredcost@gmail.com</span></span>
+              </label>
+              <label style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={form.check_dns_invited}
+                  onChange={(e) => setForm((p) => ({ ...p, check_dns_invited: e.target.checked }))}
+                />
+                <span>I sent the DNS Delegate / GitHub Repo invite to <span className="mono">myincurredcost@gmail.com</span></span>
+              </label>
+            </div>
+
             <div className="field">
-              <label htmlFor="mig-msg">Tell Us About Your Setup &amp; Goal</label>
+              <label htmlFor="mig-vault">
+                AES-256 Encrypted Auto-Wiping Access Vault (Optional — Temporary Logins / .env / DB URLs Only)
+              </label>
+              <textarea
+                id="mig-vault"
+                rows={3}
+                className="input mono"
+                style={{ height: 'auto', padding: '10px 12px', fontSize: 12.5, resize: 'vertical' }}
+                placeholder="Optional: temporary 2FA-free cPanel/WP-Admin/SSH login, DB dump URL, or production .env variables. Encrypted with AES-256-GCM and automatically destroyed after 72h or upon completion."
+                value={form.vault_credentials}
+                onChange={(e) => setForm((p) => ({ ...p, vault_credentials: e.target.value }))}
+              />
+              <div className="field-hint">
+                Never sent over email and never stored in chat history — you or MIC Support can wipe it in 1 click anytime.
+              </div>
+            </div>
+
+            <div className="field">
+              <label htmlFor="mig-msg">Notes &amp; Cutover Instructions for MIC Support</label>
               <textarea
                 id="mig-msg"
                 required
-                rows={4}
+                rows={3}
                 className="input"
                 style={{ height: 'auto', padding: '10px 12px', resize: 'vertical' }}
-                placeholder="Describe what your site/app runs (e.g. Docker, WordPress, Postgres/MySQL, custom domain) and when you'd like to switch..."
+                placeholder="Tell us what your site/app runs, any preferred low-traffic cutover hours, or ask for a quote first..."
                 value={form.message}
                 onChange={(e) => setForm((p) => ({ ...p, message: e.target.value }))}
               />
             </div>
+
+            <label
+              style={{
+                display: 'flex',
+                gap: 9,
+                alignItems: 'flex-start',
+                padding: '11px 13px',
+                borderRadius: 8,
+                border: '1px solid var(--line-strong)',
+                background: 'var(--surface-2)',
+                marginBottom: 16,
+                fontSize: 12.5,
+                cursor: 'pointer'
+              }}
+            >
+              <input
+                type="checkbox"
+                required
+                checked={form.authorized}
+                onChange={(e) => setForm((p) => ({ ...p, authorized: e.target.checked }))}
+                style={{ marginTop: 2 }}
+              />
+              <span>
+                <strong>Owner Authorization:</strong> I confirm I own or manage this domain/workload, authorize MIC Support to copy files/databases and update web DNS (<span className="mono">A/CNAME</span>) asynchronously without calls or screen-sharing, and will rotate any temporary access after completion.
+              </span>
+            </label>
 
             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
               {threads.length > 0 && (
@@ -333,8 +647,8 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
                   Cancel
                 </button>
               )}
-              <button type="submit" className="btn" disabled={busy || !form.message.trim()}>
-                {busy ? 'Opening Private Chat...' : 'Start Private Chat \u2192'}
+              <button type="submit" className="btn" disabled={busy || !form.message.trim() || !form.authorized}>
+                {busy ? 'Encrypting & Submitting...' : 'Submit All & Open Private Chat \u2192'}
               </button>
             </div>
           </form>
@@ -371,6 +685,7 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
                     <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center', marginBottom: 4 }}>
                       <span className={`tag ${st.cls}`}>{t.status.replace('_', ' ').toUpperCase()}</span>
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        {t.has_vault && <span className="tag mono">VAULT</span>}
                         {t.unread_by_user && <span className="tag tag-err">New Reply</span>}
                         <span className="field-hint mono">{fmtTime(t.last_message_at)}</span>
                       </div>
@@ -395,7 +710,7 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
               <ShimmerRows rows={4} />
             ) : !activeThread ? (
               <div className="sheet-body" style={{ color: 'var(--ink-2)' }}>
-                Select a request on the left or click <strong>+ New Migration Request</strong> to start chatting.
+                Select a request on the left or click <strong>+ New Migration Request</strong> to start.
               </div>
             ) : (
               <>
@@ -404,31 +719,94 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
                     <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginBottom: 4 }}>
                       <span className={`tag ${statusInfo.cls}`}>{statusInfo.label}</span>
                       {activeThread.site_name && <span className="tag mono">{activeThread.site_name}</span>}
+                      {activeThread.dns_provider && (
+                        <span className="tag mono">DNS: {activeThread.dns_provider.toUpperCase()}</span>
+                      )}
+                      {activeThread.preserve_mx && <span className="tag">Keep MX Email</span>}
                       {activeThread.estimated_savings && (
                         <span className="tag tag-ok">Est. Save ~{activeThread.estimated_savings}/mo</span>
                       )}
                     </div>
                     <h2 className="sheet-title">{activeThread.subject}</h2>
-                    {(activeThread.current_platform || activeThread.target_platform) && (
-                      <div className="field-hint mono">
-                        {activeThread.current_platform || 'Current Stack'}
-                        {activeThread.current_spend ? ` (${activeThread.current_spend})` : ''} &rarr;{' '}
-                        {activeThread.target_platform || 'Target Stack'}
+                    <div className="field-hint mono">
+                      {activeThread.current_platform || 'Current Stack'}
+                      {activeThread.current_spend ? ` (${activeThread.current_spend})` : ''} &rarr;{' '}
+                      {activeThread.target_platform || 'Target Stack'}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {hostShortcut && (
+                      <a
+                        href={hostShortcut.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-outline btn-sm"
+                        style={{ textDecoration: 'none' }}
+                      >
+                        {hostShortcut.label} &rarr;
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      onClick={() => setShowVaultUpdate((v) => !v)}
+                    >
+                      {activeThread.has_vault ? 'Manage Encrypted Vault' : '+ Add Encrypted Vault'}
+                    </button>
+                  </div>
+                </div>
+
+                {(activeThread.has_vault || showVaultUpdate) && (
+                  <div
+                    style={{
+                      padding: '11px 16px',
+                      borderBottom: '1px solid var(--line)',
+                      background: 'var(--surface-2)',
+                      display: 'grid',
+                      gap: 8
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <div style={{ fontSize: 12.5 }}>
+                        <strong>AES-256 Encrypted Vault:</strong>{' '}
+                        {activeThread.has_vault
+                          ? `Active (auto-wipes on completion${activeThread.vault_expires_at ? ' or ' + fmtTime(activeThread.vault_expires_at) : ''})`
+                          : 'Empty'}
                       </div>
+                      {activeThread.has_vault && (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          style={{ height: 26, fontSize: 11.5 }}
+                          disabled={busy}
+                          onClick={handleWipeVaultNow}
+                        >
+                          Wipe Vault Now
+                        </button>
+                      )}
+                    </div>
+                    {showVaultUpdate && (
+                      <form onSubmit={handleSaveVaultUpdate} style={{ display: 'grid', gap: 6 }}>
+                        <textarea
+                          rows={2}
+                          className="input mono"
+                          style={{ height: 'auto', padding: '8px 10px', fontSize: 12 }}
+                          placeholder="Paste temporary 2FA-free migration login, DB URL, or .env variables (replaces any prior vault entry)..."
+                          value={vaultDraft}
+                          onChange={(e) => setVaultDraft(e.target.value)}
+                        />
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                          <button type="button" className="btn btn-outline btn-sm" onClick={() => setShowVaultUpdate(false)}>
+                            Close
+                          </button>
+                          <button type="submit" className="btn btn-sm" disabled={busy || !vaultDraft.trim()}>
+                            Encrypt &amp; Save Vault
+                          </button>
+                        </div>
+                      </form>
                     )}
                   </div>
-                  {hostShortcut && (
-                    <a
-                      href={hostShortcut.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn btn-outline btn-sm"
-                      style={{ textDecoration: 'none' }}
-                    >
-                      {hostShortcut.label} &rarr;
-                    </a>
-                  )}
-                </div>
+                )}
 
                 {(activeThread.quote_display || activeThread.payment_url) && (
                   <div
@@ -500,7 +878,7 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
                             gap: 12
                           }}
                         >
-                          <strong>{isMe ? 'You' : m.sender_name || 'MIC Cloud Engineering'}</strong>
+                          <strong>{isMe ? 'You' : m.sender_name || 'MIC Support'}</strong>
                           <span>{fmtTime(m.created_at)}</span>
                         </div>
                         <div style={{ fontSize: 13.5, whiteSpace: 'pre-wrap', lineHeight: 1.45 }}>
@@ -525,7 +903,7 @@ export function MigrationChatScreen({ prefill, onConsumePrefill, onRefreshUnread
                   <input
                     type="text"
                     className="input"
-                    placeholder="Write a message to MIC Cloud Engineering (never paste raw keys)..."
+                    placeholder="Message MIC Support (put any temporary logins in Encrypted Vault above)..."
                     value={replyText}
                     onChange={(e) => setReplyText(e.target.value)}
                   />
