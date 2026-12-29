@@ -210,6 +210,12 @@ export const api = {
     request(`/api/admin/users/${id}/plan`, { method: 'POST', body: JSON.stringify({ plan }) }),
   adminUnlockOTP: (email) =>
     request('/api/admin/otp/unlock', { method: 'POST', body: JSON.stringify({ email }) }),
+  adminListMigrations: () => request('/api/admin/migrations'),
+  adminGetMigrationThread: (id) => request(`/api/admin/migrations/${id}`),
+  adminPostMigrationMessage: (id, message) =>
+    request(`/api/admin/migrations/${id}/messages`, { method: 'POST', body: JSON.stringify({ message }) }),
+  adminUpdateMigrationThread: (id, payload) =>
+    request(`/api/admin/migrations/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
 
   // AI-7, AI-8 & AI-9: Multi-Currency FX Rates, Proactive Spike/Digest Alerts & Billing Plan
   getCurrencyRates: () => request('/api/currency/rates'),
@@ -249,6 +255,14 @@ export const api = {
   },
   askAssistant: (question) =>
     request('/api/assistant/ask', { method: 'POST', body: JSON.stringify({ question }) }),
+
+  // Ps6 #9 (Ps-9): Private 1-on-1 Zero-Downtime Migration & Server Help Chat
+  listMigrations: () => request('/api/migrations'),
+  createMigration: (payload) =>
+    request('/api/migrations', { method: 'POST', body: JSON.stringify(payload) }),
+  getMigrationThread: (id) => request(`/api/migrations/${id}`),
+  postMigrationMessage: (id, message) =>
+    request(`/api/migrations/${id}/messages`, { method: 'POST', body: JSON.stringify({ message }) }),
 
   sendEventWithKey: async (siteKey, payload) => {
     let res;

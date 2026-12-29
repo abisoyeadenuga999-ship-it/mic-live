@@ -1,0 +1,693 @@
+package server
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/bisoye/mic/backend/internal/auth"
+)
+
+const defaultMigrationInboxEmail = "myincurredcost@gmail.com"
+
+type migrationThreadItem struct {
+	ID               string `json:"id"`
+	UserID           string `json:"user_id"`
+	UserEmail        string `json:"user_email,omitempty"`
+	UserName         string `json:"user_name,omitempty"`
+	UserPlan         string `json:"user_plan,omitempty"`
+	Subject          string `json:"subject"`
+	SiteName         string `json:"site_name"`
+	CurrentPlatform  string `json:"current_platform"`
+	TargetPlatform   string `json:"target_platform"`
+	CurrentSpend     string `json:"current_spend"`
+	EstimatedSavings string `json:"estimated_savings"`
+	Status           string `json:"status"`
+	QuoteDisplay     string `json:"quote_display"`
+	PaymentURL       string `json:"payment_url"`
+	UnreadByAdmin    bool   `json:"unread_by_admin"`
+	UnreadByUser     bool   `json:"unread_by_user"`
+	MessageCount     int    `json:"message_count"`
+	LastPreview      string `json:"last_preview"`
+	LastMessageAt    string `json:"last_message_at"`
+	CreatedAt        string `json:"created_at"`
+}
+
+type migrationMessageItem struct {
+	ID         string `json:"id"`
+	ThreadID   string `json:"thread_id"`
+	SenderRole string `json:"sender_role"` // "user" | "admin"
+	SenderName string `json:"sender_name"`
+	Body       string `json:"body"`
+	CreatedAt  string `json:"created_at"`
+}
+
+func resolveMigrationSupportEmail() string {
+	if v := strings.TrimSpace(os.Getenv("MIC_SUPPORT_EMAIL")); v != "" && strings.Contains(v, "@") {
+		return v
+	}
+	return defaultMigrationInboxEmail
+}
+
+func clampCleanLine(raw string, maxRunes int) string {
+	s := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "\r", " "), "\n", " "))
+	runes := []rune(s)
+	if len(runes) > maxRunes {
+		return strings.TrimSpace(string(runes[:maxRunes]))
+	}
+	return s
+}
+
+func validateMigrationChatMessage(raw string) (string, error) {
+	body := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
+	if body == "" {
+		return "", errors.New("Enter a message before sending")
+	}
+	runes := []rune(body)
+	if len(runes) > 2000 {
+		body = strings.TrimSpace(string(runes[:2000]))
+	}
+	if containsForbiddenSecret(body) {
+		return "", errors.New("For your security, never paste raw API keys, secret tokens, or private keys in chat — invite myincurredcost@gmail.com as a collaborator instead")
+	}
+	return body, nil
+}
+
+func validateMigrationStatus(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "open", "quoted", "in_progress", "completed", "closed":
+		return s, true
+	default:
+		return "", false
+	}
+}
+
+func validateMigrationPaymentURL(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if len(s) > 400 {
+		return "", errors.New("Payment URL is too long")
+	}
+	u, err := url.Parse(s)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil {
+		return "", errors.New("Payment link must be a valid https:// URL")
+	}
+	return s, nil
+}
+
+// GET /api/migrations — List authenticated user's private migration chat threads + unread count.
+func (s *Server) handleListMigrationThreads(w http.ResponseWriter, r *http.Request) {
+	userID := currentUserID(r)
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT
+			t.id,
+			t.user_id,
+			t.subject,
+			t.site_name,
+			t.current_platform,
+			t.target_platform,
+			t.current_spend,
+			t.estimated_savings,
+			t.status,
+			t.quote_display,
+			t.payment_url,
+			t.unread_by_admin,
+			t.unread_by_user,
+			(SELECT COUNT(*) FROM migration_messages m WHERE m.thread_id = t.id)::int,
+			COALESCE((SELECT left(m.body, 120) FROM migration_messages m WHERE m.thread_id = t.id ORDER BY m.created_at DESC LIMIT 1), ''),
+			t.last_message_at,
+			t.created_at
+		FROM migration_threads t
+		WHERE t.user_id = $1
+		ORDER BY t.last_message_at DESC
+		LIMIT 50
+	`, userID)
+	if err != nil {
+		log.Printf("list migration threads error: %v", err)
+		writeError(w, http.StatusInternalServerError, "Unable to load migration chats")
+		return
+	}
+	defer rows.Close()
+
+	threads := make([]migrationThreadItem, 0)
+	unreadCount := 0
+	for rows.Next() {
+		var it migrationThreadItem
+		var lastAt, createdAt time.Time
+		if err := rows.Scan(
+			&it.ID, &it.UserID, &it.Subject, &it.SiteName,
+			&it.CurrentPlatform, &it.TargetPlatform, &it.CurrentSpend, &it.EstimatedSavings,
+			&it.Status, &it.QuoteDisplay, &it.PaymentURL,
+			&it.UnreadByAdmin, &it.UnreadByUser,
+			&it.MessageCount, &it.LastPreview, &lastAt, &createdAt,
+		); err != nil {
+			continue
+		}
+		it.LastMessageAt = lastAt.UTC().Format(time.RFC3339)
+		it.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+		if it.UnreadByUser {
+			unreadCount++
+		}
+		threads = append(threads, it)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"threads":      threads,
+		"unread_count": unreadCount,
+	})
+}
+
+// POST /api/migrations — Create a new private migration/server-help chat thread.
+func (s *Server) handleCreateMigrationThread(w http.ResponseWriter, r *http.Request) {
+	userID := currentUserID(r)
+	if !s.checkRateLimit("mig_new:"+userID, 5, 15*time.Minute) {
+		writeError(w, http.StatusTooManyRequests, "Please use your active chat thread instead of opening multiple requests at once.")
+		return
+	}
+
+	var req struct {
+		Subject          string `json:"subject"`
+		SiteName         string `json:"site_name"`
+		CurrentPlatform  string `json:"current_platform"`
+		TargetPlatform   string `json:"target_platform"`
+		CurrentSpend     string `json:"current_spend"`
+		EstimatedSavings string `json:"estimated_savings"`
+		Message          string `json:"message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+
+	body, err := validateMigrationChatMessage(req.Message)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	siteName := clampCleanLine(req.SiteName, 80)
+	currPlat := clampCleanLine(req.CurrentPlatform, 60)
+	targPlat := clampCleanLine(req.TargetPlatform, 60)
+	currSpend := clampCleanLine(req.CurrentSpend, 40)
+	estSavings := clampCleanLine(req.EstimatedSavings, 40)
+	subject := clampCleanLine(req.Subject, 120)
+	if subject == "" {
+		if siteName != "" && targPlat != "" {
+			subject = fmt.Sprintf("Migrate %s to %s", siteName, targPlat)
+		} else if targPlat != "" {
+			subject = fmt.Sprintf("Zero-Downtime Migration to %s", targPlat)
+		} else {
+			subject = "Zero-Downtime Server & Domain Migration"
+		}
+	}
+
+	var userEmail, userName string
+	_ = s.db.QueryRowContext(r.Context(), `SELECT email, COALESCE(name, '') FROM users WHERE id = $1`, userID).Scan(&userEmail, &userName)
+	senderName := strings.TrimSpace(userName)
+	if senderName == "" {
+		senderName = userEmail
+	}
+
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to start chat request")
+		return
+	}
+	defer tx.Rollback()
+
+	var threadID string
+	var createdAt time.Time
+	err = tx.QueryRowContext(r.Context(), `
+		INSERT INTO migration_threads (
+			user_id, subject, site_name, current_platform, target_platform,
+			current_spend, estimated_savings, status, unread_by_admin, unread_by_user
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', true, false)
+		RETURNING id, created_at
+	`, userID, subject, siteName, currPlat, targPlat, currSpend, estSavings).Scan(&threadID, &createdAt)
+	if err != nil {
+		log.Printf("insert migration thread error: %v", err)
+		writeError(w, http.StatusInternalServerError, "Unable to save migration chat")
+		return
+	}
+
+	_, err = tx.ExecContext(r.Context(), `
+		INSERT INTO migration_messages (thread_id, sender_role, sender_name, body)
+		VALUES ($1, 'user', $2, $3)
+	`, threadID, senderName, body)
+	if err != nil {
+		log.Printf("insert opening migration message error: %v", err)
+		writeError(w, http.StatusInternalServerError, "Unable to save opening message")
+		return
+	}
+
+	// Instant automated welcome note in the thread so the user sees clear next steps immediately
+	welcomeNote := "Request received! Our Cloud Engineering desk has been notified and will review your stack right here in this private chat with a zero-downtime migration plan and one-time quote. (Tip: never paste raw passwords or secret keys in chat — we use collaborator invites or screen-share during cutover.)"
+	_, _ = tx.ExecContext(r.Context(), `
+		INSERT INTO migration_messages (thread_id, sender_role, sender_name, body, created_at)
+		VALUES ($1, 'admin', 'MIC Cloud Engineering', $2, now() + interval '1 millisecond')
+	`, threadID, welcomeNote)
+
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to commit migration request")
+		return
+	}
+
+	// Notify owner inbox (myincurredcost@gmail.com) asynchronously over Brevo HTTPS
+	go func(uEmail, uName, subj, sName, cPlat, tPlat, cSpend, eSav, msg string) {
+		to := resolveMigrationSupportEmail()
+		lines := []string{
+			fmt.Sprintf("Client: %s (%s)", uName, uEmail),
+			fmt.Sprintf("Topic: %s", subj),
+		}
+		if sName != "" || cPlat != "" || tPlat != "" {
+			lines = append(lines, fmt.Sprintf("Stack: %s | %s -> %s", sName, cPlat, tPlat))
+		}
+		if cSpend != "" || eSav != "" {
+			lines = append(lines, fmt.Sprintf("Spend: %s | Est. Savings: %s", cSpend, eSav))
+		}
+		lines = append(lines, "", "Message:", msg, "", "Reply directly in Owner Admin: https://mic-live.onrender.com/app/admin")
+		_, _ = auth.SendAlertEmail(to, "[MIC Migration Chat] "+subj, "New Private Migration Request", lines)
+	}(userEmail, senderName, subject, siteName, currPlat, targPlat, currSpend, estSavings, body)
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"thread_id":  threadID,
+		"created_at": createdAt.UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) loadMigrationThreadWithMessages(r *http.Request, threadID, scopeUserID string, isAdminView bool) (migrationThreadItem, []migrationMessageItem, error) {
+	var it migrationThreadItem
+	var lastAt, createdAt time.Time
+
+	query := `
+		SELECT
+			t.id, t.user_id, u.email, COALESCE(u.name, ''), COALESCE(u.plan, 'free'),
+			t.subject, t.site_name, t.current_platform, t.target_platform,
+			t.current_spend, t.estimated_savings, t.status, t.quote_display, t.payment_url,
+			t.unread_by_admin, t.unread_by_user, t.last_message_at, t.created_at
+		FROM migration_threads t
+		JOIN users u ON u.id = t.user_id
+		WHERE t.id = $1`
+	args := []any{threadID}
+	if !isAdminView {
+		query += ` AND t.user_id = $2`
+		args = append(args, scopeUserID)
+	}
+
+	err := s.db.QueryRowContext(r.Context(), query, args...).Scan(
+		&it.ID, &it.UserID, &it.UserEmail, &it.UserName, &it.UserPlan,
+		&it.Subject, &it.SiteName, &it.CurrentPlatform, &it.TargetPlatform,
+		&it.CurrentSpend, &it.EstimatedSavings, &it.Status, &it.QuoteDisplay, &it.PaymentURL,
+		&it.UnreadByAdmin, &it.UnreadByUser, &lastAt, &createdAt,
+	)
+	if err != nil {
+		return it, nil, err
+	}
+	it.LastMessageAt = lastAt.UTC().Format(time.RFC3339)
+	it.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+	if !isAdminView {
+		it.UserEmail = ""
+		it.UserPlan = ""
+	}
+
+	// Neon-friendly read receipt: only issue an UPDATE when the unread flag is actually true!
+	if isAdminView && it.UnreadByAdmin {
+		_, _ = s.db.ExecContext(r.Context(), `UPDATE migration_threads SET unread_by_admin = false WHERE id = $1 AND unread_by_admin = true`, threadID)
+		it.UnreadByAdmin = false
+	} else if !isAdminView && it.UnreadByUser {
+		_, _ = s.db.ExecContext(r.Context(), `UPDATE migration_threads SET unread_by_user = false WHERE id = $1 AND user_id = $2 AND unread_by_user = true`, threadID, scopeUserID)
+		it.UnreadByUser = false
+	}
+
+	mRows, err := s.db.QueryContext(r.Context(), `
+		SELECT id, thread_id, sender_role, sender_name, body, created_at
+		FROM migration_messages
+		WHERE thread_id = $1
+		ORDER BY created_at ASC
+		LIMIT 300
+	`, threadID)
+	if err != nil {
+		return it, nil, err
+	}
+	defer mRows.Close()
+
+	msgs := make([]migrationMessageItem, 0)
+	for mRows.Next() {
+		var m migrationMessageItem
+		var ts time.Time
+		if mRows.Scan(&m.ID, &m.ThreadID, &m.SenderRole, &m.SenderName, &m.Body, &ts) == nil {
+			m.CreatedAt = ts.UTC().Format(time.RFC3339)
+			msgs = append(msgs, m)
+		}
+	}
+	it.MessageCount = len(msgs)
+	return it, msgs, nil
+}
+
+// GET /api/migrations/{id} — Load user's private migration chat thread + messages.
+func (s *Server) handleGetMigrationThread(w http.ResponseWriter, r *http.Request) {
+	userID := currentUserID(r)
+	threadID := strings.TrimSpace(r.PathValue("id"))
+	if !isValidUUID(threadID) {
+		writeError(w, http.StatusBadRequest, "Invalid chat thread ID")
+		return
+	}
+	th, msgs, err := s.loadMigrationThreadWithMessages(r, threadID, userID, false)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "Migration chat not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to load chat messages")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"thread":   th,
+		"messages": msgs,
+	})
+}
+
+// POST /api/migrations/{id}/messages — Send a user reply inside their private migration thread.
+func (s *Server) handlePostMigrationUserMessage(w http.ResponseWriter, r *http.Request) {
+	userID := currentUserID(r)
+	threadID := strings.TrimSpace(r.PathValue("id"))
+	if !isValidUUID(threadID) {
+		writeError(w, http.StatusBadRequest, "Invalid chat thread ID")
+		return
+	}
+	if !s.checkRateLimit("mig_msg:"+userID, 25, 5*time.Minute) {
+		writeError(w, http.StatusTooManyRequests, "Sending messages too quickly. Please wait a moment.")
+		return
+	}
+
+	var req struct {
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	body, err := validateMigrationChatMessage(req.Message)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var subject, userEmail, userName string
+	err = s.db.QueryRowContext(r.Context(), `
+		SELECT t.subject, u.email, COALESCE(u.name, '')
+		FROM migration_threads t
+		JOIN users u ON u.id = t.user_id
+		WHERE t.id = $1 AND t.user_id = $2
+	`, threadID, userID).Scan(&subject, &userEmail, &userName)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "Migration chat not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to verify chat thread")
+		return
+	}
+
+	senderName := strings.TrimSpace(userName)
+	if senderName == "" {
+		senderName = userEmail
+	}
+
+	var msgID string
+	var ts time.Time
+	err = s.db.QueryRowContext(r.Context(), `
+		INSERT INTO migration_messages (thread_id, sender_role, sender_name, body)
+		VALUES ($1, 'user', $2, $3)
+		RETURNING id, created_at
+	`, threadID, senderName, body).Scan(&msgID, &ts)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to send message")
+		return
+	}
+
+	_, _ = s.db.ExecContext(r.Context(), `
+		UPDATE migration_threads
+		SET unread_by_admin = true,
+		    last_message_at = now(),
+		    status = CASE WHEN status = 'closed' THEN 'open' ELSE status END
+		WHERE id = $1
+	`, threadID)
+
+	// Throttle email ping to owner inbox to at most 1 per 10 minutes per thread
+	if s.checkRateLimit("mig_notify_adm:"+threadID, 1, 10*time.Minute) {
+		go func(uEmail, uName, subj, msg string) {
+			lines := []string{
+				fmt.Sprintf("From: %s (%s)", uName, uEmail),
+				fmt.Sprintf("Thread: %s", subj),
+				"",
+				msg,
+				"",
+				"Reply in Owner Admin: https://mic-live.onrender.com/app/admin",
+			}
+			_, _ = auth.SendAlertEmail(resolveMigrationSupportEmail(), "[MIC Chat Reply] "+subj, "New Client Message in Migration Chat", lines)
+		}(userEmail, senderName, subject, body)
+	}
+
+	writeJSON(w, http.StatusCreated, migrationMessageItem{
+		ID:         msgID,
+		ThreadID:   threadID,
+		SenderRole: "user",
+		SenderName: senderName,
+		Body:       body,
+		CreatedAt:  ts.UTC().Format(time.RFC3339),
+	})
+}
+
+// GET /api/admin/migrations — Owner Admin inbox of all private migration chat threads.
+func (s *Server) handleAdminListMigrationThreads(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT
+			t.id,
+			t.user_id,
+			u.email,
+			COALESCE(u.name, ''),
+			COALESCE(u.plan, 'free'),
+			t.subject,
+			t.site_name,
+			t.current_platform,
+			t.target_platform,
+			t.current_spend,
+			t.estimated_savings,
+			t.status,
+			t.quote_display,
+			t.payment_url,
+			t.unread_by_admin,
+			t.unread_by_user,
+			(SELECT COUNT(*) FROM migration_messages m WHERE m.thread_id = t.id)::int,
+			COALESCE((SELECT left(m.body, 120) FROM migration_messages m WHERE m.thread_id = t.id ORDER BY m.created_at DESC LIMIT 1), ''),
+			t.last_message_at,
+			t.created_at
+		FROM migration_threads t
+		JOIN users u ON u.id = t.user_id
+		ORDER BY t.unread_by_admin DESC, t.last_message_at DESC
+		LIMIT 100
+	`)
+	if err != nil {
+		log.Printf("admin list migration threads error: %v", err)
+		writeError(w, http.StatusInternalServerError, "Unable to load admin migration inbox")
+		return
+	}
+	defer rows.Close()
+
+	threads := make([]migrationThreadItem, 0)
+	unreadTotal := 0
+	for rows.Next() {
+		var it migrationThreadItem
+		var lastAt, createdAt time.Time
+		if err := rows.Scan(
+			&it.ID, &it.UserID, &it.UserEmail, &it.UserName, &it.UserPlan,
+			&it.Subject, &it.SiteName, &it.CurrentPlatform, &it.TargetPlatform,
+			&it.CurrentSpend, &it.EstimatedSavings, &it.Status, &it.QuoteDisplay, &it.PaymentURL,
+			&it.UnreadByAdmin, &it.UnreadByUser,
+			&it.MessageCount, &it.LastPreview, &lastAt, &createdAt,
+		); err != nil {
+			continue
+		}
+		it.LastMessageAt = lastAt.UTC().Format(time.RFC3339)
+		it.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+		if it.UnreadByAdmin {
+			unreadTotal++
+		}
+		threads = append(threads, it)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"threads":      threads,
+		"unread_total": unreadTotal,
+	})
+}
+
+// GET /api/admin/migrations/{id} — Load full thread + messages in Owner Admin.
+func (s *Server) handleAdminGetMigrationThread(w http.ResponseWriter, r *http.Request) {
+	threadID := strings.TrimSpace(r.PathValue("id"))
+	if !isValidUUID(threadID) {
+		writeError(w, http.StatusBadRequest, "Invalid chat thread ID")
+		return
+	}
+	th, msgs, err := s.loadMigrationThreadWithMessages(r, threadID, "", true)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "Migration chat not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to load thread details")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"thread":   th,
+		"messages": msgs,
+	})
+}
+
+// POST /api/admin/migrations/{id}/messages — Owner Admin sends a reply to the user's private migration chat.
+func (s *Server) handleAdminPostMigrationMessage(w http.ResponseWriter, r *http.Request) {
+	threadID := strings.TrimSpace(r.PathValue("id"))
+	if !isValidUUID(threadID) {
+		writeError(w, http.StatusBadRequest, "Invalid chat thread ID")
+		return
+	}
+
+	var req struct {
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	body, err := validateMigrationChatMessage(req.Message)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var userEmail, subject string
+	err = s.db.QueryRowContext(r.Context(), `
+		SELECT u.email, t.subject
+		FROM migration_threads t
+		JOIN users u ON u.id = t.user_id
+		WHERE t.id = $1
+	`, threadID).Scan(&userEmail, &subject)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "Migration chat not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to load thread")
+		return
+	}
+
+	var msgID string
+	var ts time.Time
+	err = s.db.QueryRowContext(r.Context(), `
+		INSERT INTO migration_messages (thread_id, sender_role, sender_name, body)
+		VALUES ($1, 'admin', 'MIC Cloud Engineering', $2)
+		RETURNING id, created_at
+	`, threadID, body).Scan(&msgID, &ts)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to send admin reply")
+		return
+	}
+
+	_, _ = s.db.ExecContext(r.Context(), `
+		UPDATE migration_threads
+		SET unread_by_user = true,
+		    unread_by_admin = false,
+		    last_message_at = now()
+		WHERE id = $1
+	`, threadID)
+
+	if s.checkRateLimit("mig_notify_usr:"+threadID, 1, 10*time.Minute) {
+		go func(uEmail, subj, msg string) {
+			lines := []string{
+				fmt.Sprintf("Topic: %s", subj),
+				"",
+				"MIC Cloud Engineering replied in your private migration chat:",
+				msg,
+				"",
+				"Open your private chat: https://mic-live.onrender.com/app/migrations",
+			}
+			_, _ = auth.SendAlertEmail(uEmail, "New reply on your MIC Migration Request", "MIC Cloud Engineering Replied", lines)
+		}(userEmail, subject, body)
+	}
+
+	writeJSON(w, http.StatusCreated, migrationMessageItem{
+		ID:         msgID,
+		ThreadID:   threadID,
+		SenderRole: "admin",
+		SenderName: "MIC Cloud Engineering",
+		Body:       body,
+		CreatedAt:  ts.UTC().Format(time.RFC3339),
+	})
+}
+
+// PATCH /api/admin/migrations/{id} — Update thread status, official quote display, and Paystack payment URL.
+func (s *Server) handleAdminUpdateMigrationThread(w http.ResponseWriter, r *http.Request) {
+	threadID := strings.TrimSpace(r.PathValue("id"))
+	if !isValidUUID(threadID) {
+		writeError(w, http.StatusBadRequest, "Invalid chat thread ID")
+		return
+	}
+
+	var req struct {
+		Status       string `json:"status"`
+		QuoteDisplay string `json:"quote_display"`
+		PaymentURL   string `json:"payment_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+
+	status, ok := validateMigrationStatus(req.Status)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "Invalid status (expected open, quoted, in_progress, completed, or closed)")
+		return
+	}
+	payURL, err := validateMigrationPaymentURL(req.PaymentURL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	quoteText := clampCleanLine(req.QuoteDisplay, 80)
+
+	res, err := s.db.ExecContext(r.Context(), `
+		UPDATE migration_threads
+		SET status = $2,
+		    quote_display = $3,
+		    payment_url = $4,
+		    unread_by_user = CASE WHEN $3 <> '' THEN true ELSE unread_by_user END
+		WHERE id = $1
+	`, threadID, status, quoteText, payURL)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Unable to update migration thread")
+		return
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		writeError(w, http.StatusNotFound, "Migration chat not found")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        status,
+		"quote_display": quoteText,
+		"payment_url":   payURL,
+	})
+}

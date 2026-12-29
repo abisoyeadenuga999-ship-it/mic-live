@@ -29,6 +29,7 @@ import { VisitorsScreen } from './pages/VisitorsPage';
 import { UptimeScreen } from './pages/UptimePage';
 import { AdminConsoleScreen } from './pages/AdminPage';
 import { SavingsScreen } from './pages/SavingsPage';
+import { MigrationChatScreen } from './pages/MigrationChatPage';
 import { TrendsScreen } from './pages/TrendsPage';
 import { BillingScreen } from './pages/BillingPage';
 import { AssistantWidget } from './components/AssistantWidget';
@@ -46,6 +47,7 @@ const PAGE_TITLES = {
   '/app': 'Overview | MIC',
   '/app/trends': 'Trends & Graphs | MIC',
   '/app/savings': 'Savings Tips | MIC',
+  '/app/migrations': 'Migration Chat | MIC',
   '/app/ledger': 'Daily Ledger | MIC',
   '/app/usage': 'Live Usage | MIC',
   '/app/visitors': 'Live Visitors | MIC',
@@ -78,6 +80,8 @@ export default function App() {
   const [activeVisitorsNow, setActiveVisitorsNow] = useState(0);
   const [uptimeCounts, setUptimeCounts] = useState({ total: 0, down: 0 });
   const [savingsCount, setSavingsCount] = useState(0);
+  const [migrationUnread, setMigrationUnread] = useState(0);
+  const [migrationPrefill, setMigrationPrefill] = useState(null);
   const [lastRawKey, setLastRawKey] = useState('');
   const [quickSyncing, setQuickSyncing] = useState(false);
 
@@ -143,7 +147,7 @@ export default function App() {
 
   const refreshWorkspace = useCallback(async () => {
     try {
-      const [c, d, s, i, k, cc, al, vis, sav, up] = await Promise.all([
+      const [c, d, s, i, k, cc, al, vis, sav, up, mig] = await Promise.all([
         api.getCurrentCosts(),
         api.getDailyCosts(),
         api.listSites(),
@@ -153,7 +157,8 @@ export default function App() {
         api.listBudgetAlerts().catch(() => null),
         api.getVisitors().catch(() => null),
         api.getSavings().catch(() => null),
-        api.getUptime().catch(() => null)
+        api.getUptime().catch(() => null),
+        api.listMigrations().catch(() => null)
       ]);
       setCosts(c);
       setDaily(d);
@@ -164,6 +169,7 @@ export default function App() {
       if (al) setUnackedAlerts(Number(al.unacknowledged_count || 0));
       if (vis) setActiveVisitorsNow(Number(vis.summary?.active_now || 0));
       if (sav) setSavingsCount(Number(sav.summary?.recommendation_count || 0));
+      if (mig) setMigrationUnread(Number(mig.unread_count || 0));
       if (up) {
         setUptimeCounts({
           total: Number(up.summary?.total_monitors || 0),
@@ -266,6 +272,12 @@ export default function App() {
       { to: '/app', label: 'Overview' },
       { to: '/app/trends', label: 'Trends & Graphs' },
       { to: '/app/savings', label: 'Savings Tips', count: savingsCount, live: savingsCount > 0 },
+      {
+        to: '/app/migrations',
+        label: 'Migration Chat',
+        count: migrationUnread > 0 ? migrationUnread : undefined,
+        alert: migrationUnread > 0
+      },
       { to: '/app/ledger', label: 'Daily Ledger', count: daily?.days?.length || 0 },
       { to: '/app/usage', label: 'Live Usage' },
       { to: '/app/visitors', label: 'Live Visitors', count: activeVisitorsNow, live: activeVisitorsNow > 0 },
@@ -465,7 +477,21 @@ export default function App() {
           {path === '/app/trends' ? (
             <TrendsScreen sites={sites} />
           ) : path === '/app/savings' ? (
-            <SavingsScreen user={user} navigate={navigate} />
+            <SavingsScreen
+              user={user}
+              navigate={navigate}
+              onStartMigrationChat={(draft) => {
+                setMigrationPrefill(draft || null);
+                navigate('/app/migrations');
+              }}
+            />
+          ) : path === '/app/migrations' ? (
+            <MigrationChatScreen
+              prefill={migrationPrefill}
+              onConsumePrefill={() => setMigrationPrefill(null)}
+              onRefreshUnread={refreshWorkspace}
+              navigate={navigate}
+            />
           ) : path === '/app/ledger' ? (
             <DailyLedgerScreen sites={sites} />
           ) : path === '/app/usage' ? (

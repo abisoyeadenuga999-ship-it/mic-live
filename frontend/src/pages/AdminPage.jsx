@@ -25,18 +25,63 @@ export function AdminConsoleScreen({ user }) {
   const [message, setMessage] = useState('');
   const [sentKey, markSent] = useSentState();
 
+  // Ps-9: Admin Private Migration Request Chats Inbox
+  const [migThreads, setMigThreads] = useState([]);
+  const [migUnread, setMigUnread] = useState(0);
+  const [activeMigId, setActiveMigId] = useState('');
+  const [activeMig, setActiveMig] = useState(null);
+  const [migMessages, setMigMessages] = useState([]);
+  const [migReply, setMigReply] = useState('');
+  const [migMeta, setMigMeta] = useState({ status: 'open', quote_display: '', payment_url: '' });
+
   const loadAdmin = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const res = await api.adminOverview();
+      const [res, mRes] = await Promise.all([
+        api.adminOverview(),
+        api.adminListMigrations().catch(() => ({ threads: [], unread_total: 0 }))
+      ]);
       setData(res);
+      const list = mRes.threads || [];
+      setMigThreads(list);
+      setMigUnread(Number(mRes.unread_total || 0));
+      if (list.length > 0) {
+        setActiveMigId((prev) => prev || list[0].id);
+      }
     } catch (e) {
       setError(e.message);
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const loadAdminMigThread = useCallback(async (threadId) => {
+    if (!threadId) return;
+    try {
+      const res = await api.adminGetMigrationThread(threadId);
+      if (res.thread) {
+        setActiveMig(res.thread);
+        setMigMeta({
+          status: res.thread.status || 'open',
+          quote_display: res.thread.quote_display || '',
+          payment_url: res.thread.payment_url || ''
+        });
+        setMigThreads((prev) =>
+          prev.map((t) => (t.id === threadId ? { ...t, ...res.thread, unread_by_admin: false } : t))
+        );
+      }
+      setMigMessages(res.messages || []);
+    } catch (e) {
+      setError(e.message);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (user?.is_admin && activeMigId) {
+      loadAdminMigThread(activeMigId);
+    }
+  }, [user, activeMigId, loadAdminMigThread]);
 
   useEffect(() => {
     if (user?.is_admin) {
@@ -143,6 +188,42 @@ export function AdminConsoleScreen({ user }) {
     }
   }
 
+  async function handleAdminSendMigReply(e) {
+    e.preventDefault();
+    const clean = migReply.trim();
+    if (!clean || !activeMigId) return;
+    setBusy('mig-reply');
+    setError('');
+    try {
+      const msg = await api.adminPostMigrationMessage(activeMigId, clean);
+      setMigReply('');
+      setMigMessages((prev) => [...prev, msg]);
+      await loadAdmin();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function handleAdminSaveMigMeta(e) {
+    e.preventDefault();
+    if (!activeMigId) return;
+    setBusy('mig-meta');
+    setError('');
+    setMessage('');
+    try {
+      const updated = await api.adminUpdateMigrationThread(activeMigId, migMeta);
+      setActiveMig((prev) => (prev ? { ...prev, ...updated } : prev));
+      setMessage('Updated migration thread status & official quote.');
+      await loadAdmin();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
   const summary = data?.summary || {};
   const allUsers = data?.users || [];
   const pendingOtps = data?.pending_otps || [];
@@ -208,6 +289,204 @@ export function AdminConsoleScreen({ user }) {
           </div>
         </div>
       </section>
+
+      <div className="sheet" style={{ marginBottom: 22 }}>
+        <div className="sheet-head">
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <h2 className="sheet-title">Private Migration Request Chats ({migThreads.length})</h2>
+              {migUnread > 0 && <span className="tag tag-err">{migUnread} UNREAD</span>}
+            </div>
+            <div className="field-hint">
+              Reply directly to client server/domain migration inquiries, attach a Paystack quote link, and insert your GO54 referral links in 1 click.
+            </div>
+          </div>
+        </div>
+
+        {migThreads.length === 0 ? (
+          <div className="sheet-body" style={{ color: 'var(--ink-3)', fontSize: 13.5 }}>
+            No client migration chats opened yet. When a user clicks <strong>Start Private Migration Chat</strong> on Savings Tips, their thread appears here and alerts <span className="mono">myincurredcost@gmail.com</span>.
+          </div>
+        ) : (
+          <div className="split-2" style={{ padding: 14, gap: 14, alignItems: 'start' }}>
+            <div style={{ border: '1px solid var(--line)', borderRadius: 8, overflow: 'hidden' }}>
+              {migThreads.map((t) => {
+                const selected = t.id === activeMigId;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setActiveMigId(t.id)}
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      padding: '11px 13px',
+                      border: 'none',
+                      borderBottom: '1px solid var(--line)',
+                      background: selected ? 'var(--surface-2)' : 'transparent',
+                      color: 'var(--ink)',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, alignItems: 'center', marginBottom: 3 }}>
+                      <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <span className="tag">{(t.status || 'open').toUpperCase()}</span>
+                        <span className="tag mono">{(t.user_plan || 'free').toUpperCase()}</span>
+                        {t.unread_by_admin && <span className="tag tag-err">NEW</span>}
+                      </div>
+                      <span className="field-hint mono">{fmtDate(t.last_message_at)}</span>
+                    </div>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>{t.subject}</div>
+                    <div className="field-hint mono">
+                      {t.user_name ? `${t.user_name} · ` : ''}{t.user_email}
+                    </div>
+                    {(t.current_platform || t.target_platform) && (
+                      <div className="field-hint mono">
+                        {t.current_platform || 'Cloud'} {t.current_spend ? `(${t.current_spend})` : ''} &rarr; {t.target_platform || 'Target'}
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {activeMig && (
+              <div style={{ border: '1px solid var(--line)', borderRadius: 8, overflow: 'hidden' }}>
+                <form
+                  onSubmit={handleAdminSaveMigMeta}
+                  style={{
+                    padding: 12,
+                    borderBottom: '1px solid var(--line)',
+                    background: 'var(--surface-2)',
+                    display: 'grid',
+                    gap: 8
+                  }}
+                >
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    Client: <span className="mono">{activeMig.user_email}</span>
+                    {activeMig.site_name ? ` · Site: ${activeMig.site_name}` : ''}
+                    {activeMig.estimated_savings ? ` · Est. Save: ~${activeMig.estimated_savings}/mo` : ''}
+                  </div>
+                  <div className="form-grid-3">
+                    <select
+                      aria-label="Migration status"
+                      className="select"
+                      style={{ height: 32, fontSize: 12.5 }}
+                      value={migMeta.status}
+                      onChange={(e) => setMigMeta((p) => ({ ...p, status: e.target.value }))}
+                    >
+                      <option value="open">Open</option>
+                      <option value="quoted">Quoted</option>
+                      <option value="in_progress">In Progress</option>
+                      <option value="completed">Completed</option>
+                      <option value="closed">Closed</option>
+                    </select>
+                    <input
+                      type="text"
+                      className="input"
+                      style={{ height: 32, fontSize: 12.5 }}
+                      placeholder="Quote (e.g. ₦50,000 one-time)"
+                      value={migMeta.quote_display}
+                      onChange={(e) => setMigMeta((p) => ({ ...p, quote_display: e.target.value }))}
+                    />
+                    <input
+                      type="url"
+                      className="input mono"
+                      style={{ height: 32, fontSize: 12 }}
+                      placeholder="https://paystack.shop/pay/..."
+                      value={migMeta.payment_url}
+                      onChange={(e) => setMigMeta((p) => ({ ...p, payment_url: e.target.value }))}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                    <button type="submit" className="btn btn-outline btn-sm" disabled={busy === 'mig-meta'}>
+                      {busy === 'mig-meta' ? 'Saving...' : 'Save Status & Quote Banner'}
+                    </button>
+                  </div>
+                </form>
+
+                <div
+                  style={{
+                    maxHeight: 290,
+                    overflowY: 'auto',
+                    padding: 12,
+                    display: 'grid',
+                    gap: 8,
+                    background: 'var(--bg)'
+                  }}
+                >
+                  {migMessages.map((m) => {
+                    const isAdminMsg = m.sender_role === 'admin';
+                    return (
+                      <div
+                        key={m.id}
+                        style={{
+                          justifySelf: isAdminMsg ? 'end' : 'start',
+                          maxWidth: '88%',
+                          padding: '8px 11px',
+                          borderRadius: 8,
+                          border: '1px solid var(--line)',
+                          background: isAdminMsg ? 'var(--ink)' : 'var(--surface)',
+                          color: isAdminMsg ? 'var(--bg)' : 'var(--ink)'
+                        }}
+                      >
+                        <div style={{ fontSize: 11, opacity: 0.75, marginBottom: 3 }}>
+                          <strong>{isAdminMsg ? 'MIC Engineering (You)' : m.sender_name || activeMig.user_email}</strong> · {fmtDate(m.created_at)}
+                        </div>
+                        <div style={{ fontSize: 13, whiteSpace: 'pre-wrap' }}>{m.body}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <form
+                  onSubmit={handleAdminSendMigReply}
+                  style={{ padding: 12, borderTop: '1px solid var(--line)', display: 'grid', gap: 8 }}
+                >
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      style={{ height: 26, fontSize: 11.5 }}
+                      onClick={() =>
+                        setMigReply((prev) =>
+                          `${prev ? prev + ' ' : ''}Order your Linux VPS here first so the account stays in your name: https://whogohost.com/hosting/vps/?aff=14129`
+                        )
+                      }
+                    >
+                      + Insert GO54 VPS Link
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      style={{ height: 26, fontSize: 11.5 }}
+                      onClick={() =>
+                        setMigReply((prev) =>
+                          `${prev ? prev + ' ' : ''}Order your cPanel Web Hosting plan here first: https://whogohost.com/hosting/web-hosting?aff=14129`
+                        )
+                      }
+                    >
+                      + Insert GO54 cPanel Link
+                    </button>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <input
+                      type="text"
+                      className="input"
+                      placeholder="Reply to client in private chat (also notifies their email)..."
+                      value={migReply}
+                      onChange={(e) => setMigReply(e.target.value)}
+                    />
+                    <button type="submit" className="btn btn-sm" disabled={busy === 'mig-reply' || !migReply.trim()}>
+                      {busy === 'mig-reply' ? 'Sending...' : 'Reply'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       <div className="sheet" style={{ marginBottom: 22 }}>
         <div className="sheet-head">

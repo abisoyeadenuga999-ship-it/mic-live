@@ -46,25 +46,6 @@ const DEFAULT_PARTNER_META = {
   }
 };
 
-function buildMigrationMailto({ siteName, currentPlatform, targetPlatform, currentSpendText, savingsText, workloadNote }) {
-  const subject = siteName
-    ? `Zero-Downtime Migration Inquiry — ${siteName} (${currentPlatform || 'Cloud'} to ${targetPlatform || 'Lower-Cost Tier'})`
-    : 'Zero-Downtime Cloud Migration & Cost Reduction Inquiry (via MIC)';
-  const lines = [
-    'Hello MIC Cloud Engineering Team,',
-    '',
-    'I would like a quote/plan for a zero-downtime hosting migration:',
-    siteName ? `- Site / Workload: ${siteName}` : '- Workload: MIC Workspace Stack',
-    currentPlatform ? `- Current Stack: ${currentPlatform} (${currentSpendText || 'see ledger'})` : `- Current Projected Spend: ${currentSpendText || 'see ledger'}`,
-    targetPlatform ? `- Target Platform: ${targetPlatform}` : '',
-    savingsText ? `- Estimated Monthly Savings: ~${savingsText}/mo` : '',
-    workloadNote ? `- Metered Usage: ${workloadNote}` : '',
-    '',
-    'Please share the next steps and one-time migration estimate.'
-  ].filter(Boolean);
-  return `mailto:myincurredcost@gmail.com?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(lines.join('\n'))}`;
-}
-
 // Client-side instant "What-If" estimator matching the backend 5-platform model
 function estimatePlatforms(bwGB, storageGB, monthlyRequests, serverMatrix) {
   const bw = Math.max(0, Number(bwGB) || 0);
@@ -144,7 +125,7 @@ function estimatePlatforms(bwGB, storageGB, monthlyRequests, serverMatrix) {
   });
 }
 
-export function SavingsScreen({ user, navigate }) {
+export function SavingsScreen({ user, navigate, onStartMigrationChat }) {
   const { symbol: currSymbol, isNonUSD, convert, fmt } = useCurrency();
   const [data, setData] = useState(null);
   const [waste, setWaste] = useState(null);
@@ -201,14 +182,13 @@ export function SavingsScreen({ user, navigate }) {
   const netAfterProUSD = detectedMonthlySavingsUSD > 9.5 ? detectedMonthlySavingsUSD - 9 : 0;
 
   const cheapestRow = matrix.find((r) => r.cheapest) || matrix[0];
-  const generalMigrationHref = buildMigrationMailto({
-    siteName: '',
-    currentPlatform: '',
-    targetPlatform: cheapestRow ? `${cheapestRow.platform} (${cheapestRow.tier_label})` : 'Flat-Rate VPS / Edge Tier',
-    currentSpendText: `${fmt(summary.projected_monthly_usd || 0, 2)}/mo`,
-    savingsText: detectedMonthlySavingsUSD > 0 ? fmt(detectedMonthlySavingsUSD, 2) : '',
-    workloadNote: `${sim.bw} GB bandwidth, ${sim.st} GB storage, ${sim.req} monthly requests`
-  });
+  function openMigrationChat(payload) {
+    if (onStartMigrationChat) {
+      onStartMigrationChat(payload);
+    } else {
+      navigate('/app/migrations');
+    }
+  }
 
   return (
     <div>
@@ -437,16 +417,7 @@ export function SavingsScreen({ user, navigate }) {
           </div>
         ) : (
           <div className="sheet-body" style={{ display: 'grid', gap: 14 }}>
-            {recs.map((rec) => {
-              const recMigrationHref = buildMigrationMailto({
-                siteName: rec.site_name,
-                currentPlatform: rec.current_platform,
-                targetPlatform: rec.recommended_platform,
-                currentSpendText: `${fmt(rec.current_monthly_usd, 2)}/mo`,
-                savingsText: fmt(rec.monthly_savings_usd, 2),
-                workloadNote: ''
-              });
-              return (
+            {recs.map((rec) => (
                 <div key={rec.id} className="savings-card">
                   <div className="savings-card-top">
                     <div>
@@ -497,17 +468,24 @@ export function SavingsScreen({ user, navigate }) {
                         {rec.action_label || 'View Recommended Host'} &rarr;
                       </a>
                     )}
-                    <a
-                      href={recMigrationHref}
+                    <button
+                      type="button"
                       className="btn btn-outline btn-sm"
-                      style={{ textDecoration: 'none' }}
+                      onClick={() =>
+                        openMigrationChat({
+                          site_name: rec.site_name,
+                          current_platform: rec.current_platform,
+                          target_platform: rec.recommended_platform,
+                          current_spend: `${fmt(rec.current_monthly_usd, 2)}/mo`,
+                          estimated_savings: fmt(rec.monthly_savings_usd, 2)
+                        })
+                      }
                     >
-                      Request Zero-Downtime Migration
-                    </a>
+                      Open Private Migration Chat
+                    </button>
                   </div>
                 </div>
-              );
-            })}
+            ))}
           </div>
         )}
       </div>
@@ -661,15 +639,24 @@ export function SavingsScreen({ user, navigate }) {
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <a
-              href={generalMigrationHref}
+            <button
+              type="button"
               className="btn btn-sm"
-              style={{ textDecoration: 'none' }}
+              onClick={() =>
+                openMigrationChat({
+                  site_name: '',
+                  current_platform: 'Current Cloud Stack',
+                  target_platform: cheapestRow ? `${cheapestRow.platform} (${cheapestRow.tier_label})` : 'Cloud VPS ($6-$12/mo)',
+                  current_spend: `${fmt(summary.projected_monthly_usd || 0, 2)}/mo`,
+                  estimated_savings: detectedMonthlySavingsUSD > 0 ? fmt(detectedMonthlySavingsUSD, 2) : '',
+                  workload_note: `${sim.bw} GB bandwidth, ${sim.st} GB storage, ${sim.req} monthly requests`
+                })
+              }
             >
-              Book Migration Review &rarr;
-            </a>
+              Start Private Migration Chat &rarr;
+            </button>
             <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/contact')}>
-              Contact Team
+              Contact Info
             </button>
           </div>
         </div>

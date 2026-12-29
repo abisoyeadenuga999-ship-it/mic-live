@@ -123,8 +123,16 @@ func contextualLinksForQuestion(question string) []assistantLink {
 	q := strings.ToLower(question)
 	links := make([]assistantLink, 0, 2)
 	switch {
+	case strings.Contains(q, "migrat") || strings.Contains(q, "move my"):
+		links = append(links,
+			assistantLink{Label: "Private Migration Chat", To: "/app/migrations"},
+			assistantLink{Label: "Savings & Calculator", To: "/app/savings"},
+		)
 	case strings.Contains(q, "save") || strings.Contains(q, "cheap") || strings.Contains(q, "vps") || strings.Contains(q, "cpanel") || strings.Contains(q, "eks") || strings.Contains(q, "waste"):
-		links = append(links, assistantLink{Label: "Open Savings & Calculator", To: "/app/savings"})
+		links = append(links,
+			assistantLink{Label: "Open Savings & Calculator", To: "/app/savings"},
+			assistantLink{Label: "Private Migration Chat", To: "/app/migrations"},
+		)
 	case strings.Contains(q, "uptime") || strings.Contains(q, "ssl") || strings.Contains(q, "down"):
 		links = append(links, assistantLink{Label: "Open Uptime & SSL", To: "/app/uptime"})
 	case strings.Contains(q, "plan") || strings.Contains(q, "pro") || strings.Contains(q, "agency") || strings.Contains(q, "paystack") || strings.Contains(q, "upgrade"):

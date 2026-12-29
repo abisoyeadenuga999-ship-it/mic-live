@@ -658,3 +658,48 @@ func TestPartnerLinksAndHybridGeminiAssistant(t *testing.T) {
 		t.Fatalf("expected graceful Free quota fallback on call #9, got %+v", cappedReply)
 	}
 }
+
+func TestMigrationChatValidationAndSecretGuard(t *testing.T) {
+	// Clean migration chat message passes
+	clean, err := validateMigrationChatMessage("  Hi, please help migrate myshop.com from AWS EKS ($96/mo) to a GO54 Linux VPS!  ")
+	if err != nil || !strings.Contains(clean, "myshop.com") {
+		t.Fatalf("expected clean migration chat message to pass, got (%q, %v)", clean, err)
+	}
+
+	// Empty or secret-leaking messages are blocked per Rule 7
+	if _, err := validateMigrationChatMessage("   "); err == nil {
+		t.Fatalf("expected empty chat message to fail")
+	}
+	for _, secretMsg := range []string{
+		"My AWS key is AKIAIOSFODNN7EXAMPLE please login",
+		"Here is my token xkeysib-1234567890abcdef-xyz",
+		"-----BEGIN RSA PRIVATE KEY-----",
+	} {
+		if _, err := validateMigrationChatMessage(secretMsg); err == nil {
+			t.Fatalf("expected raw secret in chat %q to be blocked", secretMsg)
+		}
+	}
+
+	// Status & Paystack payment URL validation
+	for _, st := range []string{"open", "QUOTED", "in_progress", "completed", "closed"} {
+		if _, ok := validateMigrationStatus(st); !ok {
+			t.Fatalf("expected status %q to be valid", st)
+		}
+	}
+	if _, ok := validateMigrationStatus("hacked"); ok {
+		t.Fatalf("expected unknown status to be rejected")
+	}
+
+	if u, err := validateMigrationPaymentURL("https://paystack.shop/pay/11740jdvfj"); err != nil || u == "" {
+		t.Fatalf("expected valid https Paystack link to pass, got (%q, %v)", u, err)
+	}
+	for _, badURL := range []string{
+		"javascript:alert(1)",
+		"http://insecure.example.com/pay",
+		"https://user:pass@example.com/pay",
+	} {
+		if _, err := validateMigrationPaymentURL(badURL); err == nil {
+			t.Fatalf("expected unsafe payment URL %q to be rejected", badURL)
+		}
+	}
+}

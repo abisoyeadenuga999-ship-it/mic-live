@@ -495,3 +495,34 @@ CREATE TABLE IF NOT EXISTS uptime_incidents (
 );
 CREATE INDEX IF NOT EXISTS idx_uptime_incidents_user ON uptime_incidents(user_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_uptime_incidents_open ON uptime_incidents(monitor_id) WHERE resolved_at IS NULL;
+
+-- 21. Private 1-on-1 Zero-Downtime Migration & Server Help Chat (Ps6 #9 / Ps-9)
+CREATE TABLE IF NOT EXISTS migration_threads (
+    id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id           uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    subject           text NOT NULL,
+    site_name         text NOT NULL DEFAULT '',
+    current_platform  text NOT NULL DEFAULT '',
+    target_platform   text NOT NULL DEFAULT '',
+    current_spend     text NOT NULL DEFAULT '',
+    estimated_savings text NOT NULL DEFAULT '',
+    status            text NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'quoted', 'in_progress', 'completed', 'closed')),
+    quote_display     text NOT NULL DEFAULT '',
+    payment_url       text NOT NULL DEFAULT '',
+    unread_by_admin   boolean NOT NULL DEFAULT true,
+    unread_by_user    boolean NOT NULL DEFAULT false,
+    last_message_at   timestamptz NOT NULL DEFAULT now(),
+    created_at        timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_migration_threads_user ON migration_threads(user_id, last_message_at DESC);
+CREATE INDEX IF NOT EXISTS idx_migration_threads_admin ON migration_threads(unread_by_admin DESC, last_message_at DESC);
+
+CREATE TABLE IF NOT EXISTS migration_messages (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    thread_id   uuid NOT NULL REFERENCES migration_threads(id) ON DELETE CASCADE,
+    sender_role text NOT NULL CHECK (sender_role IN ('user', 'admin')),
+    sender_name text NOT NULL DEFAULT '',
+    body        text NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_migration_messages_thread ON migration_messages(thread_id, created_at ASC);

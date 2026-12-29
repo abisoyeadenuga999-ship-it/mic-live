@@ -379,6 +379,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/admin/users/{id}/plan", s.requireAdmin(s.handleAdminSetUserPlan))
 	s.mux.HandleFunc("DELETE /api/admin/users/{id}", s.requireAdmin(s.handleAdminDeleteUser))
 	s.mux.HandleFunc("POST /api/admin/otp/unlock", s.requireAdmin(s.handleAdminUnlockOTP))
+	s.mux.HandleFunc("GET /api/admin/migrations", s.requireAdmin(s.handleAdminListMigrationThreads))
+	s.mux.HandleFunc("GET /api/admin/migrations/{id}", s.requireAdmin(s.handleAdminGetMigrationThread))
+	s.mux.HandleFunc("POST /api/admin/migrations/{id}/messages", s.requireAdmin(s.handleAdminPostMigrationMessage))
+	s.mux.HandleFunc("PATCH /api/admin/migrations/{id}", s.requireAdmin(s.handleAdminUpdateMigrationThread))
 
 	// Ps6 #2: Live Active Visitors & Cost-per-Visitor (pulse.js)
 	s.mux.HandleFunc("GET /pulse.js", s.handlePulseScript)
@@ -396,6 +400,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/uptime/{id}/check", s.requireUser(s.handleCheckUptimeMonitorNow))
 	s.mux.HandleFunc("PATCH /api/uptime/{id}", s.requireUser(s.handleUpdateUptimeMonitor))
 	s.mux.HandleFunc("DELETE /api/uptime/{id}", s.requireUser(s.handleDeleteUptimeMonitor))
+
+	// Ps6 #9 (Ps-9): Private 1-on-1 Zero-Downtime Migration & Server Help Chat
+	s.mux.HandleFunc("GET /api/migrations", s.requireUser(s.handleListMigrationThreads))
+	s.mux.HandleFunc("POST /api/migrations", s.requireUser(s.handleCreateMigrationThread))
+	s.mux.HandleFunc("GET /api/migrations/{id}", s.requireUser(s.handleGetMigrationThread))
+	s.mux.HandleFunc("POST /api/migrations/{id}/messages", s.requireUser(s.handlePostMigrationUserMessage))
 
 	// AI-7, AI-8 & AI-9: Multi-Currency FX, Proactive Spike/Digest Alerts & Freemium Plan Engine + Signed Payment Webhooks
 	s.mux.HandleFunc("GET /api/currency/rates", s.handleCurrencyRates)
