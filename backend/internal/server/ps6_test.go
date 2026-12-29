@@ -1,9 +1,11 @@
 package server
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -544,5 +546,115 @@ func TestUptimeMonitorValidationAndProbeClassification(t *testing.T) {
 	ans := answerAssistantQuestion("Are any of my websites down right now?", snap)
 	if !strings.Contains(ans.Answer, "1 of 2") || !strings.Contains(ans.Answer, "Client Portal") {
 		t.Fatalf("unexpected Ask MIC uptime reply: %q", ans.Answer)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestPartnerLinksAndHybridGeminiAssistant(t *testing.T) {
+	// 1. Default GO54 affiliate links (aff=14129) + unsafe URL guard
+	t.Setenv("PARTNER_CPANEL_URL", "")
+	t.Setenv("PARTNER_VPS_URL", "javascript:alert(1)")
+	matrix := buildPlatformMatrix(30, 5, 50000)
+	var vpsRow, cpRow platformEstimate
+	for _, row := range matrix {
+		if row.Platform == "Cloud VPS" {
+			vpsRow = row
+		}
+		if row.Platform == "cPanel Shared" {
+			cpRow = row
+		}
+	}
+	if cpRow.PartnerURL != "https://whogohost.com/hosting/web-hosting?aff=14129" || !cpRow.IsPartner {
+		t.Fatalf("unexpected cPanel partner link: %+v", cpRow)
+	}
+	if vpsRow.PartnerURL != "https://whogohost.com/hosting/vps/?aff=14129" || !vpsRow.IsPartner {
+		t.Fatalf("expected unsafe PARTNER_VPS_URL to fall back to GO54 Linux VPS aff=14129, got %+v", vpsRow)
+	}
+
+	// 2. Greeting / "can u answer any question" no longer dumps raw monthly summary
+	snap := assistantSnapshot{
+		Period:           "2026-12",
+		DaysElapsed:      29,
+		DaysInMonth:      31,
+		EffectivePlan:    "free",
+		DisplayCurrency:  "NGN",
+		TotalMTD:         ratFromStr("90.34"),
+		AllocatedMTD:     ratFromStr("0.00"),
+		UnallocatedMTD   : ratFromStr("90.34"),
+		ProjectedMonthly: ratFromStr("96.57"),
+		TopService:       "Amazon Elastic Container Service for Kubernetes",
+		TopServiceCost:   "34.57",
+		MonthlySavings:   ratFromStr("72.43"),
+		AnnualSavings:    ratFromStr("869.16"),
+	}
+	capReply := answerAssistantQuestion("can u answer any question", snap)
+	if !strings.Contains(capReply.Answer, "Ask MIC") || strings.Contains(capReply.Answer, "2026-12 Ledger Summary") {
+		t.Fatalf("expected capability explanation instead of raw summary dump, got %q", capReply.Answer)
+	}
+
+	// 3. Hybrid Layer-2 Gemini AI roundtrip via MIC_API_KEY + Free daily quota fallback (in-memory RoundTripper, zero sockets)
+	var capturedHeaderKey, capturedRevision, capturedModel, capturedSys string
+	prevTransport := geminiHTTPTransport
+	geminiHTTPTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		capturedHeaderKey = r.Header.Get("x-goog-api-key")
+		capturedRevision = r.Header.Get("Api-Revision")
+		var body geminiInteractionRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			rec := httptest.NewRecorder()
+			http.Error(rec, "bad json", http.StatusBadRequest)
+			return rec.Result(), nil
+		}
+		capturedModel = body.Model
+		capturedSys = body.SystemInstruction
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		_, _ = rec.WriteString(`{
+			"id": "inter_test_1",
+			"status": "completed",
+			"steps": [
+				{"type": "thought", "summary": [{"type": "text", "text": "Checking EKS spend"}]},
+				{"type": "model_output", "content": [{"type": "text", "text": "To cut your $34.57 Amazon EKS control-plane burn without downtime, package your Go + React app in Docker on a $6 Linux VPS behind Cloudflare."}]}
+			]
+		}`)
+		return rec.Result(), nil
+	})
+	defer func() { geminiHTTPTransport = prevTransport }()
+
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("MIC_API_KEY", "AQ.test_auth_key_123")
+	t.Setenv("GEMINI_MODEL", "gemini-2.0-flash") // legacy model string must auto-upgrade to gemini-helium
+
+	srv := New(nil, "")
+	aiReply := srv.resolveHybridAssistantReply(
+		context.Background(),
+		"user-free-1",
+		"How do I migrate my EKS cluster to Docker on a Linux VPS step by step?",
+		snap,
+	)
+	if aiReply.Mode != "hybrid_ai" || !strings.Contains(aiReply.Answer, "$34.57 Amazon EKS") {
+		t.Fatalf("unexpected hybrid AI reply: %+v", aiReply)
+	}
+	if capturedHeaderKey != "AQ.test_auth_key_123" || capturedRevision != "2026-05-20" {
+		t.Fatalf("expected x-goog-api-key & Api-Revision headers, got key=%q rev=%q", capturedHeaderKey, capturedRevision)
+	}
+	if capturedModel != "gemini-helium" {
+		t.Fatalf("expected legacy model to auto-upgrade to gemini-helium, got %q", capturedModel)
+	}
+	if !strings.Contains(capturedSys, "90.34") || !strings.Contains(capturedSys, "Kubernetes") {
+		t.Fatalf("expected live ledger snapshot inside Gemini system_instruction, got %q", capturedSys)
+	}
+
+	// Exhaust remaining 7 of 8 Free daily AI calls, then verify call #9 falls back gracefully with Pro upgrade note
+	for i := 0; i < freeDailyAIQuota-1; i++ {
+		_ = srv.resolveHybridAssistantReply(context.Background(), "user-free-1", "Explain Terraform state locking vs S3 native locking?", snap)
+	}
+	cappedReply := srv.resolveHybridAssistantReply(context.Background(), "user-free-1", "Explain Terraform state locking vs S3 native locking?", snap)
+	if cappedReply.Mode != "local" || !strings.Contains(cappedReply.Answer, "Daily Free AI quota") {
+		t.Fatalf("expected graceful Free quota fallback on call #9, got %+v", cappedReply)
 	}
 }

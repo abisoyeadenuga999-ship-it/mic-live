@@ -18,8 +18,55 @@ const WASTE_LABELS = {
   orphaned_line: 'Untagged / Orphaned Service'
 };
 
+const DEFAULT_PARTNER_META = {
+  Cloudflare: {
+    partner_url: 'https://workers.cloudflare.com/',
+    action_label: 'Compare Tier',
+    is_partner: false
+  },
+  'Cloud VPS': {
+    partner_url: 'https://whogohost.com/hosting/vps/?aff=14129',
+    action_label: 'View Linux VPS',
+    is_partner: true
+  },
+  'cPanel Shared': {
+    partner_url: 'https://whogohost.com/hosting/web-hosting?aff=14129',
+    action_label: 'View cPanel Plans',
+    is_partner: true
+  },
+  Vercel: {
+    partner_url: 'https://vercel.com/pricing',
+    action_label: 'Compare Tier',
+    is_partner: false
+  },
+  AWS: {
+    partner_url: 'https://aws.amazon.com/pricing/',
+    action_label: 'Compare Tier',
+    is_partner: false
+  }
+};
+
+function buildMigrationMailto({ siteName, currentPlatform, targetPlatform, currentSpendText, savingsText, workloadNote }) {
+  const subject = siteName
+    ? `Zero-Downtime Migration Inquiry — ${siteName} (${currentPlatform || 'Cloud'} to ${targetPlatform || 'Lower-Cost Tier'})`
+    : 'Zero-Downtime Cloud Migration & Cost Reduction Inquiry (via MIC)';
+  const lines = [
+    'Hello MIC Cloud Engineering Team,',
+    '',
+    'I would like a quote/plan for a zero-downtime hosting migration:',
+    siteName ? `- Site / Workload: ${siteName}` : '- Workload: MIC Workspace Stack',
+    currentPlatform ? `- Current Stack: ${currentPlatform} (${currentSpendText || 'see ledger'})` : `- Current Projected Spend: ${currentSpendText || 'see ledger'}`,
+    targetPlatform ? `- Target Platform: ${targetPlatform}` : '',
+    savingsText ? `- Estimated Monthly Savings: ~${savingsText}/mo` : '',
+    workloadNote ? `- Metered Usage: ${workloadNote}` : '',
+    '',
+    'Please share the next steps and one-time migration estimate.'
+  ].filter(Boolean);
+  return `mailto:myincurredcost@gmail.com?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(lines.join('\n'))}`;
+}
+
 // Client-side instant "What-If" estimator matching the backend 5-platform model
-function estimatePlatforms(bwGB, storageGB, monthlyRequests) {
+function estimatePlatforms(bwGB, storageGB, monthlyRequests, serverMatrix) {
   const bw = Math.max(0, Number(bwGB) || 0);
   const st = Math.max(0, Number(storageGB) || 0);
   const req = Math.max(0, Number(monthlyRequests) || 0);
@@ -69,6 +116,11 @@ function estimatePlatforms(bwGB, storageGB, monthlyRequests) {
     awsTier = 'EC2 + ALB + EBS + Egress';
   }
 
+  const serverLookup = {};
+  (serverMatrix || []).forEach((row) => {
+    serverLookup[row.platform] = row;
+  });
+
   const list = [
     { platform: 'Cloudflare', tier_label: cfTier, val: cf, best_for: 'Zero egress fees, static sites, edge APIs & R2 storage' },
     { platform: 'Cloud VPS', tier_label: vpsTier, val: vps, best_for: 'Full-stack Docker apps, predictable flat billing & high transfer' },
@@ -78,14 +130,21 @@ function estimatePlatforms(bwGB, storageGB, monthlyRequests) {
   ];
 
   const minVal = Math.min(...list.map((x) => x.val));
-  return list.map((x) => ({
-    ...x,
-    monthly_usd: x.val.toFixed(2),
-    cheapest: x.val === minVal
-  }));
+  return list.map((x) => {
+    const srv = serverLookup[x.platform];
+    const def = DEFAULT_PARTNER_META[x.platform] || {};
+    return {
+      ...x,
+      partner_url: srv?.partner_url || def.partner_url || '',
+      action_label: srv?.action_label || def.action_label || 'Compare Tier',
+      is_partner: Boolean(srv?.is_partner ?? def.is_partner),
+      monthly_usd: x.val.toFixed(2),
+      cheapest: x.val === minVal
+    };
+  });
 }
 
-export function SavingsScreen({ navigate }) {
+export function SavingsScreen({ user, navigate }) {
   const { symbol: currSymbol, isNonUSD, convert, fmt } = useCurrency();
   const [data, setData] = useState(null);
   const [waste, setWaste] = useState(null);
@@ -127,11 +186,29 @@ export function SavingsScreen({ navigate }) {
     if (!customSim && data?.platform_matrix?.length) {
       return data.platform_matrix;
     }
-    return estimatePlatforms(sim.bw, sim.st, sim.req);
+    return estimatePlatforms(sim.bw, sim.st, sim.req, data?.platform_matrix);
   }, [customSim, data, sim]);
 
   const summary = data?.summary || {};
   const recs = data?.recommendations || [];
+  const effectivePlan = (user?.effective_plan || 'free').toLowerCase();
+
+  // Profit Lever #3: Net Savings After MIC Pro ($9/mo) ROI Banner for Free plan users
+  const detectedMonthlySavingsUSD = Math.max(
+    Number(summary.estimated_monthly_savings || 0),
+    Number(waste?.wasted_monthly_usd || 0)
+  );
+  const netAfterProUSD = detectedMonthlySavingsUSD > 9.5 ? detectedMonthlySavingsUSD - 9 : 0;
+
+  const cheapestRow = matrix.find((r) => r.cheapest) || matrix[0];
+  const generalMigrationHref = buildMigrationMailto({
+    siteName: '',
+    currentPlatform: '',
+    targetPlatform: cheapestRow ? `${cheapestRow.platform} (${cheapestRow.tier_label})` : 'Flat-Rate VPS / Edge Tier',
+    currentSpendText: `${fmt(summary.projected_monthly_usd || 0, 2)}/mo`,
+    savingsText: detectedMonthlySavingsUSD > 0 ? fmt(detectedMonthlySavingsUSD, 2) : '',
+    workloadNote: `${sim.bw} GB bandwidth, ${sim.st} GB storage, ${sim.req} monthly requests`
+  });
 
   return (
     <div>
@@ -183,6 +260,43 @@ export function SavingsScreen({ navigate }) {
           <div className="cell-sub">12-month projected impact</div>
         </div>
       </section>
+
+      {effectivePlan === 'free' && netAfterProUSD > 0 && (
+        <div
+          className="sheet"
+          style={{
+            marginBottom: 22,
+            borderColor: 'var(--ok)',
+            background: 'var(--ok-bg)'
+          }}
+        >
+          <div
+            className="sheet-body"
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 14,
+              flexWrap: 'wrap'
+            }}
+          >
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
+                <span className="tag tag-ok">INSTANT ROI</span>
+                <strong style={{ fontSize: 14.5 }}>
+                  Net Savings After MIC Pro: +{fmt(netAfterProUSD, 2)}/mo (+{fmt(netAfterProUSD * 12, 2)}/yr)
+                </strong>
+              </div>
+              <div style={{ fontSize: 13, color: 'var(--ink-2)' }}>
+                MIC detected <strong className="mono">{fmt(detectedMonthlySavingsUSD, 2)}/mo</strong> in recoverable cloud spend — that pays for <strong>MIC Pro ($9/mo · ₦15,000/mo)</strong> and still leaves <strong className="mono" style={{ color: 'var(--ok)' }}>+{fmt(netAfterProUSD, 2)}/mo</strong> in your pocket while unlocking every hidden waste line, 90-day trend graph, and 100/day AI answers.
+              </div>
+            </div>
+            <button type="button" className="btn btn-sm" onClick={() => navigate('/app/billing')}>
+              Upgrade to MIC Pro &rarr;
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="sheet" style={{ marginBottom: 22 }}>
         <div className="sheet-head">
@@ -323,51 +437,82 @@ export function SavingsScreen({ navigate }) {
           </div>
         ) : (
           <div className="sheet-body" style={{ display: 'grid', gap: 14 }}>
-            {recs.map((rec) => (
-              <div key={rec.id} className="savings-card">
-                <div className="savings-card-top">
-                  <div>
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 6 }}>
-                      <span className={`tag ${rec.impact === 'high' ? 'tag-err' : 'tag-warn'}`}>
-                        {rec.impact === 'high' ? 'High Impact' : 'Quick Win'}
-                      </span>
-                      <span className="tag">{CATEGORY_LABELS[rec.category] || rec.category}</span>
-                      <span className="tag mono">
-                        {rec.current_platform} &rarr; {rec.recommended_platform}
-                      </span>
+            {recs.map((rec) => {
+              const recMigrationHref = buildMigrationMailto({
+                siteName: rec.site_name,
+                currentPlatform: rec.current_platform,
+                targetPlatform: rec.recommended_platform,
+                currentSpendText: `${fmt(rec.current_monthly_usd, 2)}/mo`,
+                savingsText: fmt(rec.monthly_savings_usd, 2),
+                workloadNote: ''
+              });
+              return (
+                <div key={rec.id} className="savings-card">
+                  <div className="savings-card-top">
+                    <div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 6 }}>
+                        <span className={`tag ${rec.impact === 'high' ? 'tag-err' : 'tag-warn'}`}>
+                          {rec.impact === 'high' ? 'High Impact' : 'Quick Win'}
+                        </span>
+                        <span className="tag">{CATEGORY_LABELS[rec.category] || rec.category}</span>
+                        <span className="tag mono">
+                          {rec.current_platform} &rarr; {rec.recommended_platform}
+                        </span>
+                      </div>
+                      <h3 style={{ margin: '0 0 6px', fontSize: 15 }}>{rec.title}</h3>
+                      <p style={{ margin: 0, color: 'var(--ink-2)', fontSize: 13.5 }}>{rec.reason}</p>
                     </div>
-                    <h3 style={{ margin: '0 0 6px', fontSize: 15 }}>{rec.title}</h3>
-                    <p style={{ margin: 0, color: 'var(--ink-2)', fontSize: 13.5 }}>{rec.reason}</p>
+
+                    <div className="savings-math-box">
+                      <div className="cell-label">Est. Savings</div>
+                      <div className="mono" style={{ fontSize: 20, fontWeight: 700, color: 'var(--ok)' }}>
+                        ~{fmt(rec.monthly_savings_usd, 2)}/mo
+                      </div>
+                      <div className="field-hint mono" style={{ marginTop: 2 }}>
+                        {fmt(rec.current_monthly_usd, 2)} &rarr; {fmt(rec.estimated_target_usd, 2)}/mo
+                      </div>
+                      <div className="field-hint mono">
+                        ({fmt(rec.annual_savings_usd, 2)}/yr)
+                      </div>
+                    </div>
                   </div>
 
-                  <div className="savings-math-box">
-                    <div className="cell-label">Est. Savings</div>
-                    <div className="mono" style={{ fontSize: 20, fontWeight: 700, color: 'var(--ok)' }}>
-                      ~{fmt(rec.monthly_savings_usd, 2)}/mo
-                    </div>
-                    <div className="field-hint mono" style={{ marginTop: 2 }}>
-                      {fmt(rec.current_monthly_usd, 2)} &rarr; {fmt(rec.estimated_target_usd, 2)}/mo
-                    </div>
-                    <div className="field-hint mono">
-                      ({fmt(rec.annual_savings_usd, 2)}/yr)
-                    </div>
+                  {rec.steps && rec.steps.length > 0 && (
+                    <ol style={{ margin: '12px 0 0', paddingLeft: 20, display: 'grid', gap: 4, fontSize: 12.5, color: 'var(--ink-2)' }}>
+                      {rec.steps.map((st, idx) => (
+                        <li key={idx}>{st}</li>
+                      ))}
+                    </ol>
+                  )}
+
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--line)' }}>
+                    {rec.partner_url && (
+                      <a
+                        href={rec.partner_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-sm"
+                        style={{ textDecoration: 'none' }}
+                      >
+                        {rec.action_label || 'View Recommended Host'} &rarr;
+                      </a>
+                    )}
+                    <a
+                      href={recMigrationHref}
+                      className="btn btn-outline btn-sm"
+                      style={{ textDecoration: 'none' }}
+                    >
+                      Request Zero-Downtime Migration
+                    </a>
                   </div>
                 </div>
-
-                {rec.steps && rec.steps.length > 0 && (
-                  <ol style={{ margin: '12px 0 0', paddingLeft: 20, display: 'grid', gap: 4, fontSize: 12.5, color: 'var(--ink-2)' }}>
-                    {rec.steps.map((st, idx) => (
-                      <li key={idx}>{st}</li>
-                    ))}
-                  </ol>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
 
-      <div className="sheet">
+      <div className="sheet" style={{ marginBottom: 22 }}>
         <div className="sheet-head">
           <div>
             <h2 className="sheet-title">5-Platform Hosting Cost Comparison (What-If Calculator)</h2>
@@ -453,6 +598,7 @@ export function SavingsScreen({ navigate }) {
                 <th>Estimated Tier</th>
                 <th className="hide-mobile">Best For</th>
                 <th className="num">Est. Monthly</th>
+                <th className="num">Action</th>
               </tr>
             </thead>
             <tbody>
@@ -462,6 +608,7 @@ export function SavingsScreen({ navigate }) {
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <strong>{row.platform}</strong>
                       {row.cheapest && <span className="tag tag-ok">Cheapest</span>}
+                      {row.is_partner && <span className="tag">NGN / Card Ready</span>}
                     </div>
                   </td>
                   <td className="mono" style={{ fontSize: 12.5 }}>{row.tier_label}</td>
@@ -471,10 +618,60 @@ export function SavingsScreen({ navigate }) {
                       {fmt(row.monthly_usd, 2)}/mo
                     </strong>
                   </td>
+                  <td className="num">
+                    {row.partner_url ? (
+                      <a
+                        href={row.partner_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={row.is_partner || row.cheapest ? 'btn btn-sm' : 'btn btn-outline btn-sm'}
+                        style={{ height: 28, fontSize: 12, textDecoration: 'none', whiteSpace: 'nowrap' }}
+                      >
+                        {row.action_label || 'View Plans'} &rarr;
+                      </a>
+                    ) : (
+                      <span className="field-hint">—</span>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
+        </div>
+      </div>
+
+      <div className="sheet">
+        <div
+          className="sheet-body"
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 16,
+            flexWrap: 'wrap'
+          }}
+        >
+          <div style={{ maxWidth: 680 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
+              <span className="tag">MANAGED CLOUD ENGINEERING</span>
+              <strong style={{ fontSize: 15 }}>Need a Done-For-You Zero-Downtime Migration?</strong>
+            </div>
+            <div style={{ fontSize: 13.5, color: 'var(--ink-2)' }}>
+              Don&apos;t want to risk DNS outages, SSL breakage, or database data loss moving off expensive cloud servers? Our engineering team migrates your app, Docker containers, WordPress/cPanel sites, and PostgreSQL/MySQL databases end-to-end with zero downtime.
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <a
+              href={generalMigrationHref}
+              className="btn btn-sm"
+              style={{ textDecoration: 'none' }}
+            >
+              Book Migration Review &rarr;
+            </a>
+            <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate('/contact')}>
+              Contact Team
+            </button>
+          </div>
         </div>
       </div>
     </div>

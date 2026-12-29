@@ -4,8 +4,8 @@ import { api } from '../api/client';
 const STARTER_PROMPTS = [
   'Give me a monthly summary',
   "What am I paying for that I don't need?",
+  'How do I cut AWS EKS & NAT Gateway costs?',
   'How can I save money?',
-  'Is my spend rising or dropping?',
   'How many visitors are active right now?'
 ];
 
@@ -17,7 +17,7 @@ export function AssistantWidget({ navigate }) {
     {
       role: 'assistant',
       answer:
-        'Ask me anything about your live MIC ledger — monthly spend, rising/dropping trends, unallocated waste, live visitors, or cheaper platforms.',
+        'Ask me anything about your live MIC ledger or cloud stack — monthly spend, unused cost leaks, AWS/EKS/VPS teardown steps, custom domains, or cheaper hosting platforms.',
       highlights: [],
       quick_links: [],
       follow_ups: STARTER_PROMPTS
@@ -52,6 +52,7 @@ export function AssistantWidget({ navigate }) {
         ...prev,
         {
           role: 'assistant',
+          mode: res.mode || 'local',
           answer: res.answer,
           highlights: res.highlights || [],
           quick_links: res.quick_links || [],
@@ -85,9 +86,12 @@ export function AssistantWidget({ navigate }) {
         <section className="asst-panel" role="dialog" aria-label="Ask MIC Assistant">
           <div className="asst-head">
             <div>
-              <strong style={{ fontSize: 13.5 }}>Ask MI<span className="brand-c-red">C</span></strong>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <strong style={{ fontSize: 13.5 }}>Ask MI<span className="brand-c-red">C</span></strong>
+                <span className="tag tag-ok" style={{ fontSize: 10, padding: '1px 6px' }}>HYBRID AI</span>
+              </div>
               <div className="field-hint" style={{ marginTop: 1 }}>
-                Live ledger assistant · Zero external phone-home
+                Live ledger math + Cloud &amp; FinOps AI
               </div>
             </div>
             <button
@@ -168,7 +172,7 @@ export function AssistantWidget({ navigate }) {
               type="text"
               className="input"
               style={{ height: 36, fontSize: 13 }}
-              placeholder="Ask about spend, savings, visitors..."
+              placeholder="Ask about spend, AWS/EKS, VPS, savings..."
               value={input}
               onChange={(e) => setInput(e.target.value)}
             />

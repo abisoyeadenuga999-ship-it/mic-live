@@ -465,7 +465,7 @@ export default function App() {
           {path === '/app/trends' ? (
             <TrendsScreen sites={sites} />
           ) : path === '/app/savings' ? (
-            <SavingsScreen navigate={navigate} />
+            <SavingsScreen user={user} navigate={navigate} />
           ) : path === '/app/ledger' ? (
             <DailyLedgerScreen sites={sites} />
           ) : path === '/app/usage' ? (

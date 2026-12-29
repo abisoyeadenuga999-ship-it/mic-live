@@ -1,14 +1,28 @@
 package server
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
+
+const (
+	defaultGeminiInteractionsURL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+	defaultGeminiModel           = "gemini-helium"
+	freeDailyAIQuota             = 8
+	paidDailyAIQuota             = 100
+)
+
+// geminiHTTPTransport allows deterministic in-memory unit testing in sandboxes without opening TCP sockets.
+var geminiHTTPTransport http.RoundTripper
 
 type assistantHighlight struct {
 	Label string `json:"label"`
@@ -22,6 +36,7 @@ type assistantLink struct {
 
 type assistantReply struct {
 	Answer     string               `json:"answer"`
+	Mode       string               `json:"mode,omitempty"` // "local" | "hybrid_ai"
 	Highlights []assistantHighlight `json:"highlights"`
 	QuickLinks []assistantLink      `json:"quick_links"`
 	FollowUps  []string             `json:"follow_ups"`
@@ -31,6 +46,8 @@ type assistantSnapshot struct {
 	Period           string
 	DaysElapsed      int
 	DaysInMonth      int
+	EffectivePlan    string
+	DisplayCurrency  string
 	TotalMTD         *big.Rat
 	AllocatedMTD     *big.Rat
 	UnallocatedMTD   *big.Rat
@@ -65,7 +82,130 @@ type assistantSnapshot struct {
 	DownSiteNames    []string
 }
 
-func answerAssistantQuestion(question string, snap assistantSnapshot) assistantReply {
+func resolveGeminiAPIKey() string {
+	for _, envName := range []string{"GEMINI_API_KEY", "MIC_API_KEY", "GOOGLE_API_KEY"} {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func resolveGeminiModel() string {
+	m := strings.TrimSpace(os.Getenv("GEMINI_MODEL"))
+	if m == "" {
+		return defaultGeminiModel
+	}
+	low := strings.ToLower(m)
+	if strings.HasPrefix(low, "gemini-1.5") || strings.HasPrefix(low, "gemini-2.0") || strings.HasPrefix(low, "gemini-2.5") {
+		return defaultGeminiModel
+	}
+	return m
+}
+
+func defaultHighlightsForSnapshot(snap assistantSnapshot) []assistantHighlight {
+	out := make([]assistantHighlight, 0, 3)
+	if snap.TotalMTD != nil {
+		out = append(out, assistantHighlight{Label: "MTD Total", Value: "$" + snap.TotalMTD.FloatString(2)})
+	}
+	if snap.ProjectedMonthly != nil {
+		out = append(out, assistantHighlight{Label: "Projected / mo", Value: "$" + snap.ProjectedMonthly.FloatString(2)})
+	}
+	if snap.MonthlySavings != nil && snap.MonthlySavings.Sign() > 0 {
+		out = append(out, assistantHighlight{Label: "Est. Savings", Value: "$" + snap.MonthlySavings.FloatString(2) + "/mo"})
+	} else if snap.TopService != "" {
+		out = append(out, assistantHighlight{Label: "Top Service", Value: snap.TopService})
+	}
+	return out
+}
+
+func contextualLinksForQuestion(question string) []assistantLink {
+	q := strings.ToLower(question)
+	links := make([]assistantLink, 0, 2)
+	switch {
+	case strings.Contains(q, "save") || strings.Contains(q, "cheap") || strings.Contains(q, "vps") || strings.Contains(q, "cpanel") || strings.Contains(q, "eks") || strings.Contains(q, "waste"):
+		links = append(links, assistantLink{Label: "Open Savings & Calculator", To: "/app/savings"})
+	case strings.Contains(q, "uptime") || strings.Contains(q, "ssl") || strings.Contains(q, "down"):
+		links = append(links, assistantLink{Label: "Open Uptime & SSL", To: "/app/uptime"})
+	case strings.Contains(q, "plan") || strings.Contains(q, "pro") || strings.Contains(q, "agency") || strings.Contains(q, "paystack") || strings.Contains(q, "upgrade"):
+		links = append(links, assistantLink{Label: "Open Billing & Plans", To: "/app/billing"})
+	case strings.Contains(q, "domain") || strings.Contains(q, "connect") || strings.Contains(q, "aws") || strings.Contains(q, "cloudflare") || strings.Contains(q, "vercel"):
+		links = append(links, assistantLink{Label: "Open Cloud Connections", To: "/app/integrations"})
+	default:
+		links = append(links,
+			assistantLink{Label: "Savings Tips", To: "/app/savings"},
+			assistantLink{Label: "Trends & Graphs", To: "/app/trends"},
+		)
+	}
+	return links
+}
+
+func buildExecutiveSummaryReply(snap assistantSnapshot) assistantReply {
+	topSitePart := "No site-allocated spend yet."
+	if snap.TopSiteName != "" {
+		topSitePart = fmt.Sprintf("Top site: %s ($%s MTD).", snap.TopSiteName, snap.TopSiteCost)
+	}
+	topSvcPart := ""
+	if snap.TopService != "" {
+		topSvcPart = fmt.Sprintf(" Top service: %s ($%s).", snap.TopService, snap.TopServiceCost)
+	}
+	savPart := ""
+	if len(snap.Recs) > 0 && snap.MonthlySavings != nil {
+		savPart = fmt.Sprintf(" You also have %d cost-saving suggestion(s) worth ~$%s/mo.", len(snap.Recs), snap.MonthlySavings.FloatString(2))
+	}
+	totalStr := "0.00"
+	if snap.TotalMTD != nil {
+		totalStr = snap.TotalMTD.FloatString(2)
+	}
+	allocStr := "0.00"
+	if snap.AllocatedMTD != nil {
+		allocStr = snap.AllocatedMTD.FloatString(2)
+	}
+	unallocStr := "0.00"
+	if snap.UnallocatedMTD != nil {
+		unallocStr = snap.UnallocatedMTD.FloatString(2)
+	}
+	projStr := "0.00"
+	if snap.ProjectedMonthly != nil {
+		projStr = snap.ProjectedMonthly.FloatString(2)
+	}
+	savStr := "0.00"
+	if snap.MonthlySavings != nil {
+		savStr = snap.MonthlySavings.FloatString(2)
+	}
+	return assistantReply{
+		Mode: "local",
+		Answer: fmt.Sprintf(
+			"%s Ledger Summary (Day %d of %d): Total cloud spend is $%s USD ($%s allocated, $%s unallocated), projecting ~$%s/mo with a %s (%s%%) 30-day trend. %s%s Live visitors: %d active now, %d unique this month.%s",
+			snap.Period, snap.DaysElapsed, snap.DaysInMonth,
+			totalStr, allocStr, unallocStr,
+			projStr, snap.TrendDir, snap.TrendDeltaPct,
+			topSitePart, topSvcPart, snap.ActiveNow, snap.MonthUnique, savPart,
+		),
+		Highlights: []assistantHighlight{
+			{Label: "MTD Total", Value: "$" + totalStr},
+			{Label: "Projected / mo", Value: "$" + projStr},
+			{Label: "Est. Savings", Value: "$" + savStr + "/mo"},
+			{Label: "Active Visitors", Value: fmt.Sprintf("%d now", snap.ActiveNow)},
+		},
+		QuickLinks: []assistantLink{
+			{Label: "View Trends", To: "/app/trends"},
+			{Label: "Savings Tips", To: "/app/savings"},
+			{Label: "Live Visitors", To: "/app/visitors"},
+		},
+		FollowUps: []string{
+			"How can I save money?",
+			"What am I paying for that I don't need?",
+			"Why is my spend rising or dropping?",
+			"How many visitors are active right now?",
+		},
+	}
+}
+
+// answerAssistantLocal evaluates Layer-1 instant deterministic intents.
+// It returns (reply, true) when a structured ledger intent clearly matches,
+// or (fallbackReply, false) when the question is open-ended so Layer-2 Gemini AI can answer it if configured.
+func answerAssistantLocal(question string, snap assistantSnapshot, aiEnabled bool) (assistantReply, bool) {
 	q := strings.ToLower(strings.TrimSpace(question))
 
 	hasAny := func(words ...string) bool {
@@ -77,10 +217,83 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 		return false
 	}
 
-	// 0a. Ps-8 Website Uptime / Outage / SSL intent
+	isExactGreeting := q == "hi" || q == "hello" || q == "hey" || q == "yo" ||
+		strings.HasPrefix(q, "hi ") || strings.HasPrefix(q, "hello ") || strings.HasPrefix(q, "hey ") ||
+		strings.HasPrefix(q, "good morning") || strings.HasPrefix(q, "good afternoon") || strings.HasPrefix(q, "good evening")
+
+	// 00. Greeting / Capability / "Can you answer any question?" intent
+	if isExactGreeting || hasAny("can u answer", "can you answer", "any question", "random question", "what can you do", "what can u do", "who are you", "help me", "how do you work") {
+		modeBadge := "local"
+		brainLine := "I combine instant ledger math with built-in Cloud & FinOps playbooks."
+		if aiEnabled {
+			modeBadge = "hybrid_ai"
+			brainLine = "Hybrid AI is active — I combine instant exact ledger math with Gemini AI so you can ask both live account questions and open-ended Cloud, AWS/EKS, VPS, Domain, DevOps, or FinOps questions."
+		}
+		return assistantReply{
+			Mode: modeBadge,
+			Answer: fmt.Sprintf(
+				"Hi! I'm Ask MIC — your Cloud FinOps & Infrastructure assistant. %s\n\nYou can ask me:\n• Exact live workspace questions (MTD spend, rising/dropping trends, unused cost leaks, live visitors, uptime & SSL)\n• Step-by-step cloud teardown & migration advice (e.g., cutting AWS EKS/NAT/ALB bills, moving to a $6 Cloud VPS, cPanel, or Cloudflare)\n• MIC setup, custom domains, multi-currency FX, or Pro/Agency plans.",
+				brainLine,
+			),
+			Highlights: defaultHighlightsForSnapshot(snap),
+			QuickLinks: []assistantLink{
+				{Label: "Savings & Calculator", To: "/app/savings"},
+				{Label: "Cloud Connections", To: "/app/integrations"},
+			},
+			FollowUps: []string{
+				"Give me a monthly summary",
+				"What am I paying for that I don't need?",
+				"How do I reduce AWS EKS and NAT Gateway costs?",
+				"How can I save money?",
+			},
+		}, true
+	}
+
+	// If the user asks a specific cloud engineering "how/why/what is" teardown question (like EKS, Kubernetes, Terraform, Docker, NAT, DNS)
+	// and Gemini AI is active, let Layer-2 Gemini AI give a tailored technical answer grounded in their snapshot!
+	isDeepEngineeringQ := hasAny("eks", "kubernetes", "k8s", "terraform", "docker", "dockerfile", "nginx", "postgres", "rds", "nat gateway", "ec2", "lightsail", "s3", "cloudfront", "route53", "dns", "migrate", "migration", "serverless") &&
+		hasAny("how", "why", "explain", "difference", "best way", "step", "replace", "move", "alternative", "what is", "vs")
+	if isDeepEngineeringQ && aiEnabled {
+		return assistantReply{}, false
+	}
+
+	// 0a. Plans / Pricing / Billing / Currency intent
+	if hasAny("pricing", "pro plan", "agency plan", "how much is mic", "subscription", "paystack", "refund", "currency", "naira", "ngn", "fx rate", "custom fx") {
+		planLabel := strings.ToUpper(strings.TrimSpace(snap.EffectivePlan))
+		if planLabel == "" {
+			planLabel = "FREE"
+		}
+		currLabel := strings.TrimSpace(snap.DisplayCurrency)
+		if currLabel == "" {
+			currLabel = "USD"
+		}
+		return assistantReply{
+			Mode: "local",
+			Answer: fmt.Sprintf(
+				"You are currently on the %s plan displaying in %s.\n\n• Free ($0): 2 sites, 1 cloud/domain connection, 14-day trends, top unused-cost leak teaser.\n• MIC Pro ($9/mo · ₦15,000/mo): Unlimited sites & cloud connections, 90-day trends, full Unused Cost Detector & teardown checklists, custom bank/card FX rate, and 100/day AI answers.\n• MIC Agency ($29/mo · ₦45,000/mo): Everything in Pro + multi-client operations & priority alerts.",
+				planLabel, currLabel,
+			),
+			Highlights: []assistantHighlight{
+				{Label: "Current Plan", Value: planLabel},
+				{Label: "Display Currency", Value: currLabel},
+			},
+			QuickLinks: []assistantLink{
+				{Label: "Billing & Plans", To: "/app/billing"},
+				{Label: "Currency & FX Settings", To: "/app/settings"},
+			},
+			FollowUps: []string{
+				"What am I paying for that I don't need?",
+				"How can I save money?",
+				"Give me a monthly summary",
+			},
+		}, true
+	}
+
+	// 0b. Ps-8 Website Uptime / Outage / SSL intent
 	if hasAny("down", "uptime", "outage", "offline", "502", "unreachable", "ssl", "certificate") && !hasAny("downsize", "downgrade", "dropping", "drop") {
 		if snap.UptimeTotal == 0 {
 			return assistantReply{
+				Mode:   "local",
 				Answer: "You have 0 website uptime monitors configured right now. Add your domain under Uptime & SSL to get instant DOWN & RECOVERED alerts (with 2-check confirmation) plus SSL certificate expiry warnings.",
 				Highlights: []assistantHighlight{
 					{Label: "Monitors", Value: "0 configured"},
@@ -92,13 +305,14 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 					"What am I paying for that I don't need?",
 					"Give me a monthly summary",
 				},
-			}
+			}, true
 		}
 		ans := fmt.Sprintf("All %d monitored website(s) are currently UP and responding normally.", snap.UptimeUp)
 		if snap.UptimeDown > 0 {
 			ans = fmt.Sprintf("Alert: %d of %d monitored website(s) are currently DOWN (%s).", snap.UptimeDown, snap.UptimeTotal, strings.Join(snap.DownSiteNames, ", "))
 		}
 		return assistantReply{
+			Mode:   "local",
 			Answer: ans,
 			Highlights: []assistantHighlight{
 				{Label: "Sites UP", Value: fmt.Sprintf("%d", snap.UptimeUp)},
@@ -112,13 +326,14 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 				"Give me a monthly summary",
 				"How many visitors are active right now?",
 			},
-		}
+		}, true
 	}
 
-	// 0. Ps-7 Unused / Unneeded Cost Detector intent
+	// 0c. Ps-7 Unused / Unneeded Cost Detector intent
 	if hasAny("not needed", "unneeded", "unused", "leaking", "leak", "wasting", "waste", "idle", "don't need", "dont need", "paying for nothing") {
 		if snap.Waste.TotalFindings == 0 {
 			return assistantReply{
+				Mode: "local",
 				Answer: fmt.Sprintf(
 					"Good news — the Unused Cost Detector scanned your %s cloud lines and found 0 unneeded idle services, flat-line zero-traffic charges, or duplicate stacks right now.",
 					snap.Period,
@@ -135,7 +350,7 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 					"What is in Unallocated?",
 					"Give me a monthly summary",
 				},
-			}
+			}, true
 		}
 
 		lines := []string{
@@ -149,7 +364,7 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 			lines = append(lines, fmt.Sprintf("Top leak: %s on %s (%s) — ~$%s/mo. %s", top.Title, top.SiteName, top.Provider, top.WastedMonthlyUSD, top.Reason))
 		}
 		if snap.Waste.LockedCount > 0 {
-			lines = append(lines, fmt.Sprintf("Plus %d additional unneeded charge(s) are locked on the Free plan — upgrade to Pro ($9/mo) to reveal every service name and teardown checklist.", snap.Waste.LockedCount))
+			lines = append(lines, fmt.Sprintf("Plus %d additional unneeded charge(s) are locked on the Free plan — upgrade to Pro ($9/mo · ₦15,000/mo) to reveal every service name and teardown checklist.", snap.Waste.LockedCount))
 		} else if len(snap.Waste.Findings) > 1 {
 			next := snap.Waste.Findings[1]
 			lines = append(lines, fmt.Sprintf("Next leak: %s (~$%s/mo).", next.Title, next.WastedMonthlyUSD))
@@ -161,6 +376,7 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 		}
 
 		return assistantReply{
+			Mode:   "local",
 			Answer: strings.Join(lines, "\n\n"),
 			Highlights: []assistantHighlight{
 				{Label: "Leaks Found", Value: fmt.Sprintf("%d", snap.Waste.TotalFindings)},
@@ -173,20 +389,29 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 				"What is in Unallocated?",
 				"Is my spend rising or dropping?",
 			},
-		}
+		}, true
 	}
 
 	// 1. Cheaper platform / Cost-saving intent
 	if hasAny("save", "saving", "cheaper", "cheap", "reduce", "cut", "switch", "vercel", "cloudflare", "vps", "cpanel", "optimize") && !hasAny("connect", "link", "setup", "how to add") {
+		cheapPlat := snap.CheapestPlatform.Platform
+		cheapTier := snap.CheapestPlatform.TierLabel
+		cheapUSD := snap.CheapestPlatform.MonthlyUSD
+		if cheapPlat == "" {
+			cheapPlat = "Cloudflare"
+			cheapTier = "Free Tier (Workers + R2)"
+			cheapUSD = "0.00"
+		}
 		if len(snap.Recs) == 0 {
 			return assistantReply{
+				Mode: "local",
 				Answer: fmt.Sprintf(
 					"Your current %s ledger looks lean — projected spend is $%s/mo with no high-waste flags triggered right now. Based on your workload, %s (%s at ~$%s/mo) currently benchmarks as the lowest-cost hosting tier.",
-					snap.Period, snap.ProjectedMonthly.FloatString(2), snap.CheapestPlatform.Platform, snap.CheapestPlatform.TierLabel, snap.CheapestPlatform.MonthlyUSD,
+					snap.Period, snap.ProjectedMonthly.FloatString(2), cheapPlat, cheapTier, cheapUSD,
 				),
 				Highlights: []assistantHighlight{
 					{Label: "Projected / mo", Value: "$" + snap.ProjectedMonthly.FloatString(2)},
-					{Label: "Cheapest Tier", Value: snap.CheapestPlatform.Platform + " ($" + snap.CheapestPlatform.MonthlyUSD + "/mo)"},
+					{Label: "Cheapest Tier", Value: cheapPlat + " ($" + cheapUSD + "/mo)"},
 				},
 				QuickLinks: []assistantLink{
 					{Label: "Open 5-Platform Calculator", To: "/app/savings"},
@@ -196,7 +421,7 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 					"Is my spend rising or dropping?",
 					"Give me a monthly summary",
 				},
-			}
+			}, true
 		}
 
 		top := snap.Recs[0]
@@ -208,11 +433,12 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 			lines = append(lines, fmt.Sprintf("Next: %s (~$%s/mo savings).", snap.Recs[1].Title, snap.Recs[1].MonthlySavingsUSD))
 		}
 		return assistantReply{
+			Mode:   "local",
 			Answer: strings.Join(lines, "\n\n"),
 			Highlights: []assistantHighlight{
 				{Label: "Est. Monthly Savings", Value: "$" + snap.MonthlySavings.FloatString(2) + "/mo"},
 				{Label: "Est. Annual Savings", Value: "$" + snap.AnnualSavings.FloatString(2) + "/yr"},
-				{Label: "Cheapest Benchmark", Value: snap.CheapestPlatform.Platform + " ($" + snap.CheapestPlatform.MonthlyUSD + ")"},
+				{Label: "Cheapest Benchmark", Value: cheapPlat + " ($" + cheapUSD + ")"},
 			},
 			QuickLinks: []assistantLink{
 				{Label: "Review Savings Tips", To: "/app/savings"},
@@ -223,7 +449,7 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 				"Which service costs the most?",
 				"How many visitors are active right now?",
 			},
-		}
+		}, true
 	}
 
 	// 2. Live Visitors / Cost-per-Visitor intent
@@ -241,6 +467,7 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 			)
 		}
 		return assistantReply{
+			Mode:   "local",
 			Answer: ans,
 			Highlights: []assistantHighlight{
 				{Label: "Active Now (5m)", Value: fmt.Sprintf("%d", snap.ActiveNow)},
@@ -256,7 +483,7 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 				"Give me a monthly summary",
 				"Is my spend rising or dropping?",
 			},
-		}
+		}, true
 	}
 
 	// 3. Unallocated / Untagged Spend intent
@@ -274,6 +501,7 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 			snap.Period, snap.UnallocatedMTD.FloatString(2), snap.TotalMTD.FloatString(2), svcText,
 		)
 		return assistantReply{
+			Mode:   "local",
 			Answer: ans,
 			Highlights: []assistantHighlight{
 				{Label: "Unallocated MTD", Value: "$" + snap.UnallocatedMTD.FloatString(2)},
@@ -288,11 +516,12 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 				"Which service costs the most?",
 				"Any alerts or mismatches?",
 			},
-		}
+		}, true
 	}
 
 	// 4. Rising / Dropping Trend / Spike / Top Driver intent
-	if hasAny("spike", "rising", "dropping", "trend", "graph", "chart", "highest", "most expensive", "top service", "driver", "why") {
+	if hasAny("spike", "rising", "dropping", "trend", "graph", "chart", "highest", "most expensive", "top service", "driver") ||
+		(hasAny("why") && hasAny("spend", "cost", "bill", "high", "up", "increase")) {
 		topSvcLine := "No service charges have been imported in the last 30 days yet."
 		if snap.TopService != "" {
 			topSvcLine = fmt.Sprintf("Your #1 cost driver is %s ($%s MTD).", snap.TopService, snap.TopServiceCost)
@@ -302,6 +531,7 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 			peakLine = fmt.Sprintf(" Your highest single billing day in the last 30 days was %s at $%s.", snap.PeakDateUTC, snap.PeakDayUSD)
 		}
 		return assistantReply{
+			Mode: "local",
 			Answer: fmt.Sprintf(
 				"Over the last 30 days your daily spend trend is %s (%s%% vs. the prior half-window). %s%s",
 				snap.TrendDir, snap.TrendDeltaPct, topSvcLine, peakLine,
@@ -320,12 +550,13 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 				"What is in Unallocated?",
 				"Give me a monthly summary",
 			},
-		}
+		}, true
 	}
 
 	// 5. Cross-Check / Mismatches / Budget Alerts intent
 	if hasAny("mismatch", "cross-check", "crosscheck", "drift", "alert", "budget", "webhook", "warning") {
 		return assistantReply{
+			Mode: "local",
 			Answer: fmt.Sprintf(
 				"You currently have %d unacknowledged budget alert(s) and %d custom Cross-Check rule(s) configured. Open Cross-Check to compare provider billing lines against your metered app events, or Ranking & Alerts to review and acknowledge provider webhooks.",
 				snap.UnackedAlerts, snap.CrossCheckRules,
@@ -343,18 +574,20 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 				"How can I save money?",
 				"Is my spend rising or dropping?",
 			},
-		}
+		}, true
 	}
 
-	// 6. Setup / Connect Provider intent
-	if hasAny("connect", "link", "setup", "how to", "integrate", "api key", "token") {
+	// 6. Setup / Connect Provider / Any Custom Domain intent
+	if hasAny("connect", "link", "setup", "integrate", "api key", "token", "own domain", "custom domain") ||
+		(hasAny("how to") && hasAny("add", "site", "domain", "aws", "cpanel", "cloudflare", "vercel")) {
 		provList := "none connected yet"
 		if len(snap.ActiveProviders) > 0 {
 			provList = strings.Join(snap.ActiveProviders, ", ")
 		}
 		return assistantReply{
+			Mode: "local",
 			Answer: fmt.Sprintf(
-				"You currently have %d active cloud/hosting connection(s) (%s) and %d registered site(s). Open Cloud Connections for step-by-step read-only linking instructions for AWS, cPanel, Vercel, Cloudflare, GCP, and Azure (raw tokens stay strictly in .env per Rule 7).",
+				"You currently have %d active cloud/hosting connection(s) (%s) and %d registered site(s). Open Cloud Connections to link Any Custom Domain (Namecheap, GoDaddy, Whogohost/GO54, Hostinger — zero DNS changes) or read-only AWS, cPanel, Vercel, Cloudflare, GCP, and Azure.",
 				snap.IntegrationCount, provList, snap.SiteCount,
 			),
 			Highlights: []assistantHighlight{
@@ -369,52 +602,243 @@ func answerAssistantQuestion(question string, snap assistantSnapshot) assistantR
 				"Give me a monthly summary",
 				"How many visitors are active right now?",
 			},
-		}
+		}, true
 	}
 
-	// 7. Default: Full Executive Monthly Summary
-	topSitePart := "No site-allocated spend yet."
-	if snap.TopSiteName != "" {
-		topSitePart = fmt.Sprintf("Top site: %s ($%s MTD).", snap.TopSiteName, snap.TopSiteCost)
+	// 7. Built-in Cloud Engineering Teardown Responder (when AI is offline/unset)
+	if hasAny("eks", "kubernetes", "k8s", "nat gateway", "load balancer", "alb", "elb", "ec2", "rds") {
+		return assistantReply{
+			Mode: "local",
+			Answer: "AWS control-plane & networking baselines burn 24/7 even with zero traffic:\n• Amazon EKS charges ~$0.10/hr (~$73/mo) per cluster before worker nodes — delete unused test clusters (`eksctl delete cluster` or `terraform destroy`) or run small Docker apps on a single $6/mo Linux VPS.\n• NAT Gateways charge ~$32/mo + data processing — use VPC Gateway Endpoints for S3/DynamoDB or public subnets with strict Security Groups for non-prod.\n• Application Load Balancers (~$16+/mo) — consolidate multiple domains behind one ingress/Caddy/Nginx proxy.",
+			Highlights: defaultHighlightsForSnapshot(snap),
+			QuickLinks: []assistantLink{
+				{Label: "Compare on 5-Platform Calculator", To: "/app/savings"},
+			},
+			FollowUps: []string{
+				"What am I paying for that I don't need?",
+				"How can I save money?",
+				"Give me a monthly summary",
+			},
+		}, !aiEnabled
 	}
-	topSvcPart := ""
+
+	// 8. Explicit Monthly Summary / Total Spend intent
+	if hasAny("summary", "overview", "monthly", "total", "how much", "my spend", "my bill", "my cost", "ledger", "status", "report") {
+		return buildExecutiveSummaryReply(snap), true
+	}
+
+	// 9. Unmatched / Open-Ended Question:
+	// If Gemini AI is active, return matched=false so Layer 2 answers naturally!
+	// If Gemini AI is NOT active, return a friendly conversational fallback (instead of dumping a raw summary unprompted).
+	totalStr := "0.00"
+	if snap.TotalMTD != nil {
+		totalStr = snap.TotalMTD.FloatString(2)
+	}
+	topLine := ""
 	if snap.TopService != "" {
-		topSvcPart = fmt.Sprintf(" Top service: %s ($%s).", snap.TopService, snap.TopServiceCost)
+		topLine = fmt.Sprintf(" (top driver: %s at $%s)", snap.TopService, snap.TopServiceCost)
 	}
-	savPart := ""
-	if len(snap.Recs) > 0 {
-		savPart = fmt.Sprintf(" You also have %d cost-saving suggestion(s) worth ~$%s/mo.", len(snap.Recs), snap.MonthlySavings.FloatString(2))
-	}
-	return assistantReply{
+	fallback := assistantReply{
+		Mode: "local",
 		Answer: fmt.Sprintf(
-			"%s Ledger Summary (Day %d of %d): Total cloud spend is $%s USD ($%s allocated, $%s unallocated), projecting ~$%s/mo with a %s (%s%%) 30-day trend. %s%s Live visitors: %d active now, %d unique this month.%s",
-			snap.Period, snap.DaysElapsed, snap.DaysInMonth,
-			snap.TotalMTD.FloatString(2), snap.AllocatedMTD.FloatString(2), snap.UnallocatedMTD.FloatString(2),
-			snap.ProjectedMonthly.FloatString(2), snap.TrendDir, snap.TrendDeltaPct,
-			topSitePart, topSvcPart, snap.ActiveNow, snap.MonthUnique, savPart,
+			"Right now I'm running in instant ledger mode (your %s spend is $%s MTD%s). Ask me about your monthly summary, unused cost leaks, cheaper hosting switches, rising/dropping trends, live visitors, uptime & SSL, or AWS/EKS teardown steps — or set GEMINI_API_KEY in Render Environment to unlock open-ended AI answers.",
+			snap.Period, totalStr, topLine,
 		),
-		Highlights: []assistantHighlight{
-			{Label: "MTD Total", Value: "$" + snap.TotalMTD.FloatString(2)},
-			{Label: "Projected / mo", Value: "$" + snap.ProjectedMonthly.FloatString(2)},
-			{Label: "Est. Savings", Value: "$" + snap.MonthlySavings.FloatString(2) + "/mo"},
-			{Label: "Active Visitors", Value: fmt.Sprintf("%d now", snap.ActiveNow)},
-		},
-		QuickLinks: []assistantLink{
-			{Label: "View Trends", To: "/app/trends"},
-			{Label: "Savings Tips", To: "/app/savings"},
-			{Label: "Live Visitors", To: "/app/visitors"},
-		},
+		Highlights: defaultHighlightsForSnapshot(snap),
+		QuickLinks: contextualLinksForQuestion(question),
 		FollowUps: []string{
+			"Give me a monthly summary",
+			"What am I paying for that I don't need?",
 			"How can I save money?",
-			"Why is my spend rising or dropping?",
-			"What is in Unallocated?",
-			"How many visitors are active right now?",
+			"Is my spend rising or dropping?",
 		},
 	}
+	return fallback, false
 }
 
-// POST /api/assistant/ask — Answers natural-language cost, visitor, trend, and savings questions
-// directly from the authenticated user's real PostgreSQL ledger (Ps6 #5: $0 local engine, zero external phone-home).
+// answerAssistantQuestion preserves deterministic unit-test entry point for Layer-1 routing.
+func answerAssistantQuestion(question string, snap assistantSnapshot) assistantReply {
+	rep, _ := answerAssistantLocal(question, snap, false)
+	return rep
+}
+
+func buildGeminiSystemInstruction(snap assistantSnapshot) string {
+	totalStr := "0.00"
+	if snap.TotalMTD != nil {
+		totalStr = snap.TotalMTD.FloatString(2)
+	}
+	allocStr := "0.00"
+	if snap.AllocatedMTD != nil {
+		allocStr = snap.AllocatedMTD.FloatString(2)
+	}
+	unallocStr := "0.00"
+	if snap.UnallocatedMTD != nil {
+		unallocStr = snap.UnallocatedMTD.FloatString(2)
+	}
+	projStr := "0.00"
+	if snap.ProjectedMonthly != nil {
+		projStr = snap.ProjectedMonthly.FloatString(2)
+	}
+	savStr := "0.00"
+	if snap.MonthlySavings != nil {
+		savStr = snap.MonthlySavings.FloatString(2)
+	}
+	planLabel := strings.ToUpper(strings.TrimSpace(snap.EffectivePlan))
+	if planLabel == "" {
+		planLabel = "FREE"
+	}
+	curr := strings.TrimSpace(snap.DisplayCurrency)
+	if curr == "" {
+		curr = "USD"
+	}
+	unallocSvcs := "none"
+	if len(snap.UnallocServices) > 0 {
+		n := len(snap.UnallocServices)
+		if n > 5 {
+			n = 5
+		}
+		unallocSvcs = strings.Join(snap.UnallocServices[:n], ", ")
+	}
+	provs := "none"
+	if len(snap.ActiveProviders) > 0 {
+		provs = strings.Join(snap.ActiveProviders, ", ")
+	}
+
+	return fmt.Sprintf(
+		`You are Ask MIC, the built-in Cloud FinOps & Web Infrastructure AI inside My Incurred Cost (MIC — https://mic-live.onrender.com).
+Keep replies concise, practical, and friendly (under 140 words, using short bullet points where helpful; no markdown tables).
+You help users understand their live cloud/hosting costs, cut AWS/EKS/EC2/NAT/Vercel/cPanel/VPS bills, troubleshoot domains/DNS/SSL/uptime/Docker/Terraform, and use MIC features.
+If a question is completely unrelated to technology, cloud, hosting, websites, software engineering, business finance, or MIC (for example homework essays or celebrity gossip), politely state in one sentence that Ask MIC focuses on Cloud, Hosting, DevOps & Cost Optimization and offer to help review their stack.
+
+Live authenticated workspace snapshot (Period %s, Day %d of %d, Plan %s, Display Currency %s):
+- MTD Cloud Spend: $%s USD ($%s allocated, $%s unallocated); Projected Monthly: ~$%s/mo
+- 30-Day Trend: %s (%s%%); Peak Day: $%s on %s
+- Top Site: %s ($%s); Top Cloud Service: %s ($%s)
+- Unallocated Services: %s; Connected Providers: %s (%d sites)
+- Savings Engine: %d recommendation(s) saving ~$%s/mo; Cheapest 5-Platform Benchmark: %s (%s at $%s/mo)
+- Unused Cost Detector: %d finding(s), ~$%s/mo potential leak
+- Live Visitors (pulse.js): %d active now, %d monthly unique (Avg Cost/Visitor $%s)
+- Uptime Monitors: %d total (%d UP, %d DOWN)`,
+		snap.Period, snap.DaysElapsed, snap.DaysInMonth, planLabel, curr,
+		totalStr, allocStr, unallocStr, projStr,
+		snap.TrendDir, snap.TrendDeltaPct, snap.PeakDayUSD, snap.PeakDateUTC,
+		snap.TopSiteName, snap.TopSiteCost, snap.TopService, snap.TopServiceCost,
+		unallocSvcs, provs, snap.SiteCount,
+		len(snap.Recs), savStr, snap.CheapestPlatform.Platform, snap.CheapestPlatform.TierLabel, snap.CheapestPlatform.MonthlyUSD,
+		snap.Waste.TotalFindings, snap.Waste.WastedMonthlyUSD,
+		snap.ActiveNow, snap.MonthUnique, snap.AvgCostPerVis,
+		snap.UptimeTotal, snap.UptimeUp, snap.UptimeDown,
+	)
+}
+
+type geminiInteractionRequest struct {
+	Model             string                  `json:"model"`
+	SystemInstruction string                  `json:"system_instruction,omitempty"`
+	Input             string                  `json:"input"`
+	Store             bool                    `json:"store"`
+	GenerationConfig  *geminiGenerationConfig `json:"generation_config,omitempty"`
+}
+
+type geminiGenerationConfig struct {
+	MaxOutputTokens int `json:"max_output_tokens,omitempty"`
+}
+
+type geminiInteractionResponse struct {
+	OutputText string `json:"output_text"`
+	Steps      []struct {
+		Type    string `json:"type"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"steps"`
+}
+
+func extractGeminiInteractionText(resp geminiInteractionResponse) string {
+	if t := strings.TrimSpace(resp.OutputText); t != "" {
+		return t
+	}
+	// Mirrors Google GenAI SDK interaction.output_text: collect text blocks from trailing model_output steps.
+	var parts []string
+	for i := len(resp.Steps) - 1; i >= 0; i-- {
+		st := resp.Steps[i]
+		if st.Type != "model_output" {
+			if len(parts) > 0 {
+				break
+			}
+			continue
+		}
+		var stepParts []string
+		for _, c := range st.Content {
+			if (c.Type == "text" || c.Type == "") && strings.TrimSpace(c.Text) != "" {
+				stepParts = append(stepParts, strings.TrimSpace(c.Text))
+			}
+		}
+		if len(stepParts) > 0 {
+			parts = append([][]string{stepParts}[0], parts...)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n\n"))
+}
+
+func callGeminiAssistant(ctx context.Context, apiKey, question string, snap assistantSnapshot) (string, error) {
+	payload := geminiInteractionRequest{
+		Model:             resolveGeminiModel(),
+		SystemInstruction: buildGeminiSystemInstruction(snap),
+		Input:             question,
+		Store:             false,
+		GenerationConfig: &geminiGenerationConfig{
+			MaxOutputTokens: 550,
+		},
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, defaultGeminiInteractionsURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("x-goog-api-key", apiKey)
+	httpReq.Header.Set("Api-Revision", "2026-05-20")
+
+	client := &http.Client{
+		Timeout:   18 * time.Second,
+		Transport: geminiHTTPTransport,
+	}
+	res, err := client.Do(httpReq)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 256*1024))
+	if err != nil {
+		return "", err
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return "", fmt.Errorf("gemini interactions status %d", res.StatusCode)
+	}
+
+	var parsed geminiInteractionResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", err
+	}
+	text := extractGeminiInteractionText(parsed)
+	if text == "" {
+		return "", fmt.Errorf("empty gemini output")
+	}
+	return text, nil
+}
+
+// POST /api/assistant/ask — Hybrid Ask MIC engine:
+// Layer 1 answers structured ledger questions instantaneously at $0 cost;
+// Layer 2 answers open-ended Cloud, DevOps, Hosting & FinOps questions via Gemini AI grounded in the user's live snapshot.
 func (s *Server) handleAssistantAsk(w http.ResponseWriter, r *http.Request) {
 	userID := currentUserID(r)
 	if !s.checkRateLimit("asst:"+userID, 30, 1*time.Minute) {
@@ -431,11 +855,11 @@ func (s *Server) handleAssistantAsk(w http.ResponseWriter, r *http.Request) {
 	}
 	q := strings.TrimSpace(req.Question)
 	if q == "" {
-		writeError(w, http.StatusBadRequest, "Enter a question about your costs, sites, trends, or visitors")
+		writeError(w, http.StatusBadRequest, "Enter a question about your costs, sites, trends, or cloud setup")
 		return
 	}
-	if len([]rune(q)) > 400 {
-		q = string([]rune(q)[:400])
+	if len([]rune(q)) > 500 {
+		q = string([]rune(q)[:500])
 	}
 
 	nowUTC := time.Now().UTC()
@@ -453,7 +877,7 @@ func (s *Server) handleAssistantAsk(w http.ResponseWriter, r *http.Request) {
 		DaysInMonth: daysInMonth,
 	}
 
-	// 1. Core MTD totals, counts, and alerts
+	// 1. Core MTD totals, counts, alerts, and display currency
 	var totalStr, allocStr, unallocStr, unallocSvcCSV, provCSV string
 	err := s.db.QueryRowContext(r.Context(), `
 		SELECT
@@ -465,11 +889,13 @@ func (s *Server) handleAssistantAsk(w http.ResponseWriter, r *http.Request) {
 			(SELECT COUNT(*) FROM integrations WHERE user_id = $1 AND status = 'active'),
 			COALESCE((SELECT string_agg(DISTINCT provider, ',') FROM integrations WHERE user_id = $1 AND status = 'active'), ''),
 			(SELECT COUNT(*) FROM budget_alerts WHERE user_id = $1 AND acknowledged_at IS NULL),
-			(SELECT COUNT(*) FROM crosscheck_rules WHERE user_id = $1)
+			(SELECT COUNT(*) FROM crosscheck_rules WHERE user_id = $1),
+			COALESCE((SELECT display_currency FROM users WHERE id = $1), 'USD')
 	`, userID, monthStart, nextMonth).Scan(
 		&totalStr, &allocStr, &unallocStr, &unallocSvcCSV,
 		&snap.SiteCount, &snap.IntegrationCount, &provCSV,
 		&snap.UnackedAlerts, &snap.CrossCheckRules,
+		&snap.DisplayCurrency,
 	)
 	if err != nil {
 		log.Printf("assistant snapshot query error: %v", err)
@@ -636,7 +1062,8 @@ func (s *Server) handleAssistantAsk(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	_, _, planLim := s.getUserPlanLimits(r.Context(), userID)
+	_, effPlan, planLim := s.getUserPlanLimits(r.Context(), userID)
+	snap.EffectivePlan = effPlan
 	if wRep, wErr := s.computeWasteReport(r.Context(), userID, planLim.WasteDetectorFull); wErr == nil {
 		snap.Waste = wRep
 	}
@@ -656,6 +1083,48 @@ func (s *Server) handleAssistantAsk(w http.ResponseWriter, r *http.Request) {
 	}
 	s.uptimeMu.Unlock()
 
-	reply := answerAssistantQuestion(q, snap)
+	reply := s.resolveHybridAssistantReply(r.Context(), userID, q, snap)
 	writeJSON(w, http.StatusOK, reply)
+}
+
+func (s *Server) resolveHybridAssistantReply(ctx context.Context, userID, question string, snap assistantSnapshot) assistantReply {
+	apiKey := resolveGeminiAPIKey()
+	aiEnabled := apiKey != ""
+
+	localReply, matched := answerAssistantLocal(question, snap, aiEnabled)
+	if matched || !aiEnabled {
+		return localReply
+	}
+
+	dailyCap := freeDailyAIQuota
+	if snap.EffectivePlan == "pro" || snap.EffectivePlan == "agency" {
+		dailyCap = paidDailyAIQuota
+	}
+	if !s.checkRateLimit("asst_ai_day:"+userID, dailyCap, 24*time.Hour) {
+		fallback, _ := answerAssistantLocal(question, snap, false)
+		if snap.EffectivePlan == "free" {
+			fallback.Answer += fmt.Sprintf("\n\n(Daily Free AI quota of %d open-ended AI answers reached — upgrade to MIC Pro for %d/day deep AI answers, while instant ledger checks remain unlimited.)", freeDailyAIQuota, paidDailyAIQuota)
+			fallback.QuickLinks = append(fallback.QuickLinks, assistantLink{Label: "Upgrade to MIC Pro", To: "/app/billing"})
+		}
+		return fallback
+	}
+
+	aiText, err := callGeminiAssistant(ctx, apiKey, question, snap)
+	if err != nil {
+		log.Printf("assistant gemini fallback (err=%v)", err)
+		fallback, _ := answerAssistantLocal(question, snap, false)
+		return fallback
+	}
+
+	return assistantReply{
+		Answer:     aiText,
+		Mode:       "hybrid_ai",
+		Highlights: defaultHighlightsForSnapshot(snap),
+		QuickLinks: contextualLinksForQuestion(question),
+		FollowUps: []string{
+			"What am I paying for that I don't need?",
+			"How can I save money?",
+			"Give me a monthly summary",
+		},
+	}
 }

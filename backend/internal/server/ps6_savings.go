@@ -5,10 +5,28 @@ import (
 	"log"
 	"math/big"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"time"
 )
+
+const (
+	defaultPartnerCPanelURL     = "https://whogohost.com/hosting/web-hosting?aff=14129"
+	defaultPartnerVPSURL        = "https://whogohost.com/hosting/vps/?aff=14129"
+	defaultPartnerCloudflareURL = "https://workers.cloudflare.com/"
+	defaultPartnerVercelURL     = "https://vercel.com/pricing"
+	defaultPartnerAWSURL        = "https://aws.amazon.com/pricing/"
+)
+
+func resolveSafePartnerURL(envKey, fallback string) (string, bool) {
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw != "" && (strings.HasPrefix(raw, "https://") || strings.HasPrefix(raw, "http://")) {
+		return raw, true
+	}
+	isAffiliateDefault := strings.Contains(fallback, "aff=")
+	return fallback, isAffiliateDefault
+}
 
 type savingsSiteInput struct {
 	SiteID         string
@@ -41,6 +59,8 @@ type savingsRecommendation struct {
 	EstimatedTargetUSD  string   `json:"estimated_target_usd"`
 	MonthlySavingsUSD   string   `json:"monthly_savings_usd"`
 	AnnualSavingsUSD    string   `json:"annual_savings_usd"`
+	PartnerURL          string   `json:"partner_url,omitempty"`
+	ActionLabel         string   `json:"action_label,omitempty"`
 	savingsVal          *big.Rat
 }
 
@@ -50,6 +70,9 @@ type platformEstimate struct {
 	MonthlyUSD   string `json:"monthly_usd"`
 	BestFor      string `json:"best_for"`
 	Cheapest     bool   `json:"cheapest"`
+	PartnerURL   string `json:"partner_url"`
+	ActionLabel  string `json:"action_label"`
+	IsPartner    bool   `json:"is_partner"`
 	estimatedVal *big.Rat
 }
 
@@ -126,6 +149,9 @@ func evaluateSavingsRecommendations(
 ) ([]savingsRecommendation, *big.Rat, *big.Rat) {
 	recs := make([]savingsRecommendation, 0)
 	twelve := big.NewRat(12, 1)
+	vpsURL, _ := resolveSafePartnerURL("PARTNER_VPS_URL", defaultPartnerVPSURL)
+	cpanelURL, _ := resolveSafePartnerURL("PARTNER_CPANEL_URL", defaultPartnerCPanelURL)
+	cfURL, _ := resolveSafePartnerURL("PARTNER_CLOUDFLARE_URL", defaultPartnerCloudflareURL)
 
 	addRec := func(r savingsRecommendation, current, target *big.Rat) {
 		sav := ratSubFloorZero(current, target)
@@ -231,6 +257,8 @@ func evaluateSavingsRecommendations(
 							"Keep PostgreSQL on a scale-to-zero tier (e.g., Neon) instead of an always-on AWS RDS instance.",
 							"Tear down the replaced AWS EC2/ELB resources and verify the drop in MIC Daily Ledger.",
 						},
+						PartnerURL:  cfURL,
+						ActionLabel: "Explore Edge Tier",
 					}, s.ProjectedUSD, target)
 				}
 			} else if proj > 40.0 {
@@ -254,6 +282,8 @@ func evaluateSavingsRecommendations(
 						"Front the VPS with Cloudflare Free proxy to offload static assets and bandwidth.",
 						"Decommission AWS load balancers and NAT gateways once DNS cutover completes.",
 					},
+					PartnerURL:  vpsURL,
+					ActionLabel: "View Linux VPS Plans",
 				}, s.ProjectedUSD, target)
 			}
 		}
@@ -262,9 +292,13 @@ func evaluateSavingsRecommendations(
 		if hasProvider(s.Providers, "vercel") && proj >= 25.0 {
 			target := ratFromFloat(5.0)
 			recPlat := "Cloudflare Workers + R2"
+			recURL := cfURL
+			recLabel := "Explore Cloudflare Workers"
 			if proj >= 60.0 {
 				target = ratFromFloat(12.0)
 				recPlat = "Cloud VPS + Cloudflare CDN"
+				recURL = vpsURL
+				recLabel = "View Linux VPS Plans"
 			}
 			addRec(savingsRecommendation{
 				ID:                  "vercel-to-cf-" + s.SiteID,
@@ -281,6 +315,8 @@ func evaluateSavingsRecommendations(
 					"Offload images, videos, and large downloads to Cloudflare R2 (zero egress charges).",
 					"Evaluate Cloudflare Pages/Workers ($5/mo base) or a flat-rate Docker VPS if serverless function invocations exceed Pro quotas.",
 				},
+				PartnerURL:  recURL,
+				ActionLabel: recLabel,
 			}, s.ProjectedUSD, target)
 		}
 
@@ -302,6 +338,8 @@ func evaluateSavingsRecommendations(
 					"If the site is static HTML/React, move hosting to Cloudflare Pages ($0/mo) and keep only email/DNS.",
 					"If PHP/WordPress is required, downgrade to an entry shared plan ($4-$6/mo) or a compact VPS.",
 				},
+				PartnerURL:  cpanelURL,
+				ActionLabel: "View Starter cPanel Plans",
 			}, s.ProjectedUSD, target)
 		}
 
@@ -422,12 +460,18 @@ func buildPlatformMatrix(bwGB, storageGB, monthlyRequests float64) []platformEst
 		awsTier = "EC2 + ALB + EBS + Egress"
 	}
 
+	cfURL, cfPartner := resolveSafePartnerURL("PARTNER_CLOUDFLARE_URL", defaultPartnerCloudflareURL)
+	vpsURL, vpsPartner := resolveSafePartnerURL("PARTNER_VPS_URL", defaultPartnerVPSURL)
+	cpURL, cpPartner := resolveSafePartnerURL("PARTNER_CPANEL_URL", defaultPartnerCPanelURL)
+	vcURL, vcPartner := resolveSafePartnerURL("PARTNER_VERCEL_URL", defaultPartnerVercelURL)
+	awsURL, awsPartner := resolveSafePartnerURL("PARTNER_AWS_URL", defaultPartnerAWSURL)
+
 	list := []platformEstimate{
-		{Platform: "Cloudflare", TierLabel: cfTier, BestFor: "Zero egress fees, static sites, edge APIs & R2 storage", estimatedVal: ratFromFloat(cf)},
-		{Platform: "Cloud VPS", TierLabel: vpsTier, BestFor: "Full-stack Docker apps, predictable flat billing & high transfer", estimatedVal: ratFromFloat(vps)},
-		{Platform: "cPanel Shared", TierLabel: cpTier, BestFor: "WordPress, PHP & bundled email + domains on a fixed plan", estimatedVal: ratFromFloat(cp)},
-		{Platform: "Vercel", TierLabel: vcTier, BestFor: "Next.js / React teams wanting zero-config git previews", estimatedVal: ratFromFloat(vc)},
-		{Platform: "AWS", TierLabel: awsTier, BestFor: "Enterprise compliance, private VPCs & specialized cloud services", estimatedVal: ratFromFloat(aws)},
+		{Platform: "Cloudflare", TierLabel: cfTier, BestFor: "Zero egress fees, static sites, edge APIs & R2 storage", PartnerURL: cfURL, ActionLabel: "Compare Tier", IsPartner: cfPartner, estimatedVal: ratFromFloat(cf)},
+		{Platform: "Cloud VPS", TierLabel: vpsTier, BestFor: "Full-stack Docker apps, predictable flat billing & high transfer", PartnerURL: vpsURL, ActionLabel: "View Linux VPS", IsPartner: vpsPartner, estimatedVal: ratFromFloat(vps)},
+		{Platform: "cPanel Shared", TierLabel: cpTier, BestFor: "WordPress, PHP & bundled email + domains on a fixed plan", PartnerURL: cpURL, ActionLabel: "View cPanel Plans", IsPartner: cpPartner, estimatedVal: ratFromFloat(cp)},
+		{Platform: "Vercel", TierLabel: vcTier, BestFor: "Next.js / React teams wanting zero-config git previews", PartnerURL: vcURL, ActionLabel: "Compare Tier", IsPartner: vcPartner, estimatedVal: ratFromFloat(vc)},
+		{Platform: "AWS", TierLabel: awsTier, BestFor: "Enterprise compliance, private VPCs & specialized cloud services", PartnerURL: awsURL, ActionLabel: "Compare Tier", IsPartner: awsPartner, estimatedVal: ratFromFloat(aws)},
 	}
 
 	minIdx := 0
