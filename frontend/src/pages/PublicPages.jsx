@@ -1277,6 +1277,11 @@ export function TermsPage() {
           External cloud APIs update on delayed schedules and may meter billing queries (such as AWS Cost Explorer&apos;s $0.01 per paginated request). Configure sync intervals accordingly.
         </p>
 
+        <h2>Third-Party Trademarks</h2>
+        <p>
+          All third-party cloud, hosting, and payment provider names, marks, and icons referenced in MIC (including AWS, Google Cloud, Microsoft Azure, Cloudflare, Vercel, cPanel, and Paystack) remain the property of their respective owners and are displayed strictly to identify supported customer integrations. MIC is an independent platform and is not endorsed by or affiliated with those providers unless explicitly stated.
+        </p>
+
         <h2>Account Ownership &amp; Support</h2>
         <p>
           You retain full ownership of your usage and cost records and may disconnect integrations or delete your account at any time. Questions? Contact{' '}

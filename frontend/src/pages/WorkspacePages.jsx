@@ -733,6 +733,74 @@ const PROVIDER_META = {
   }
 };
 
+function ProviderIcon({ provider, size = 14 }) {
+  const s = size;
+  const common = { width: s, height: s, viewBox: '0 0 24 24', style: { flexShrink: 0, display: 'block' }, 'aria-hidden': 'true' };
+  switch (provider) {
+    case 'connected':
+      return (
+        <svg {...common} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="3" width="7" height="7" rx="1.5" />
+          <rect x="14" y="3" width="7" height="7" rx="1.5" />
+          <rect x="3" y="14" width="7" height="7" rx="1.5" />
+          <rect x="14" y="14" width="7" height="7" rx="1.5" />
+        </svg>
+      );
+    case 'custom':
+      return (
+        <svg {...common} fill="none" stroke="#0d9488" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="12" cy="12" r="9" />
+          <line x1="3" y1="12" x2="21" y2="12" />
+          <path d="M12 3a14.5 14.5 0 0 1 0 18 14.5 14.5 0 0 1 0-18z" />
+        </svg>
+      );
+    case 'aws':
+      return (
+        <svg {...common} fill="none">
+          <path d="M12 3L4.5 7.2v7.6L12 19l7.5-4.2V7.2L12 3z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+          <path d="M4.5 7.2L12 11.4l7.5-4.2M12 11.4V19" stroke="currentColor" strokeWidth="1.6" />
+          <path d="M5 20.5c4.2 2.1 9.8 2.1 14 0" stroke="#FF9900" strokeWidth="2.2" strokeLinecap="round" />
+        </svg>
+      );
+    case 'cpanel':
+      return (
+        <svg {...common} fill="none">
+          <rect x="2.5" y="4" width="19" height="16" rx="4" fill="#FF6C2C" />
+          <path d="M10.2 9.5a3 3 0 1 0 0 5M14 14.8V9.2h2.4a1.8 1.8 0 0 1 0 3.6H14" stroke="#ffffff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case 'vercel':
+      return (
+        <svg {...common} fill="currentColor">
+          <polygon points="12,3.5 22,20.5 2,20.5" />
+        </svg>
+      );
+    case 'cloudflare':
+      return (
+        <svg {...common} fill="#F38020">
+          <path d="M17.6 18H7.2a4.4 4.4 0 0 1-.6-8.76A6 6 0 0 1 18.2 10.5a3.8 3.8 0 0 1-.6 7.5z" />
+        </svg>
+      );
+    case 'gcp':
+      return (
+        <svg {...common} fill="none">
+          <path d="M12 4a6.5 6.5 0 0 0-6.1 4.3A4.5 4.5 0 0 0 6.5 17h3v-3h-2a1.5 1.5 0 0 1 0-3h.8l.3-.8A3.5 3.5 0 0 1 12 7V4z" fill="#EA4335" />
+          <path d="M12 4v3a3.5 3.5 0 0 1 3.4 2.7l.3.8h.8a1.5 1.5 0 0 1 0 3h-2v3h3a4.5 4.5 0 0 0 .6-8.96A6.5 6.5 0 0 0 12 4z" fill="#4285F4" />
+          <rect x="9.5" y="14" width="5" height="3" fill="#34A853" />
+          <circle cx="12" cy="11.5" r="1.8" fill="#FBBC05" />
+        </svg>
+      );
+    case 'azure':
+      return (
+        <svg {...common} fill="#0078D4">
+          <path d="M13.4 3.5L6.2 15.8h4.6l2.6-5.2 3.1 6.9H8.8l-1.5 2.5h14.2L13.4 3.5z" />
+        </svg>
+      );
+    default:
+      return null;
+  }
+}
+
 function integrationSubtitle(intg) {
   const c = intg.config || {};
   switch (intg.provider) {
@@ -760,7 +828,7 @@ function integrationSubtitle(intg) {
 }
 
 export function IntegrationsScreen({ integrations, onRefresh, navigate }) {
-  const [provider, setProvider] = useState('custom');
+  const [provider, setProvider] = useState(() => (integrations && integrations.length > 0 ? 'connected' : 'custom'));
   const [form, setForm] = useState({
     domain_name: '',
     host_name: '',
@@ -788,16 +856,58 @@ export function IntegrationsScreen({ integrations, onRefresh, navigate }) {
   const [message, setMessage] = useState('');
   const [showPolicyHelp, setShowPolicyHelp] = useState(true);
 
-  const meta = PROVIDER_META[provider];
+  const isConnectedSpace = provider === 'connected';
+  const meta = PROVIDER_META[provider] || PROVIDER_META.custom;
+  const countsByProvider = integrations.reduce((acc, item) => {
+    const p = item.provider || 'other';
+    acc[p] = (acc[p] || 0) + 1;
+    return acc;
+  }, {});
+  const scopedIntegrations = isConnectedSpace
+    ? integrations
+    : integrations.filter((intg) => intg.provider === provider);
+  const customDomainCount = countsByProvider.custom || 0;
+  const cloudApiCount = Math.max(0, integrations.length - customDomainCount);
+  const activeIntegrationCount = integrations.filter((i) => i.status === 'active').length;
 
   function handleProviderSwitch(nextProv) {
     setProvider(nextProv);
     setError('');
     setMessage('');
-    setForm((prev) => ({
-      ...prev,
-      sync_interval_hours: PROVIDER_META[nextProv].defaultInterval
-    }));
+    if (PROVIDER_META[nextProv]) {
+      setForm((prev) => ({
+        ...prev,
+        sync_interval_hours: PROVIDER_META[nextProv].defaultInterval
+      }));
+    }
+  }
+
+  async function handleSyncAll(listToSync) {
+    const targets = Array.isArray(listToSync) && listToSync.length > 0 ? listToSync : integrations;
+    if (busy || targets.length === 0) return;
+    setError('');
+    setMessage('');
+    setBusy('sync-all');
+    try {
+      let totalLines = 0;
+      let firstErr = null;
+      for (const intg of targets) {
+        try {
+          const res = await api.syncIntegration(intg.id);
+          totalLines += Number(res.lines_upserted || 0);
+        } catch (e) {
+          if (!firstErr) firstErr = e;
+        }
+      }
+      await onRefresh();
+      if (firstErr) {
+        setError(firstErr.message);
+      } else {
+        setMessage(`Synced ${targets.length} connected account(s) (${totalLines} billing line(s) updated).`);
+      }
+    } finally {
+      setBusy('');
+    }
   }
 
   function fillDemo() {
@@ -920,22 +1030,46 @@ export function IntegrationsScreen({ integrations, onRefresh, navigate }) {
     }
   }
 
+  const tabLabel = (key, base) => (countsByProvider[key] ? `${base} (${countsByProvider[key]})` : base);
+
   return (
     <div>
       <div className="page-hdr">
         <div>
           <h1 className="page-title">Cloud, Domain &amp; Hosting Connections</h1>
           <div className="page-sub">
-            Works with <strong>any custom domain or hosting provider</strong> (Hostinger, Namecheap, DigitalOcean, Render, Railway, WordPress, VPS) plus direct read-only billing APIs for AWS, cPanel, Vercel, Cloudflare, GCP, and Azure.
+            Manage all connected websites &amp; cloud accounts in one space, or pick any provider tab to link and view that provider alone.
           </div>
         </div>
-        <button
-          type="button"
-          className="btn btn-outline btn-sm"
-          onClick={() => setShowPolicyHelp(!showPolicyHelp)}
-        >
-          {showPolicyHelp ? `Hide ${meta.label} Instructions` : `How to Link ${meta.label}`}
-        </button>
+        {isConnectedSpace ? (
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {integrations.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                disabled={Boolean(busy)}
+                onClick={() => handleSyncAll(integrations)}
+              >
+                {busy === 'sync-all' ? 'Syncing All...' : `Sync All (${integrations.length})`}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => handleProviderSwitch('custom')}
+            >
+              + Link Domain / Host
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            onClick={() => setShowPolicyHelp(!showPolicyHelp)}
+          >
+            {showPolicyHelp ? `Hide ${meta.label} Instructions` : `How to Link ${meta.label}`}
+          </button>
+        )}
       </div>
 
       {error && <div className="banner-err">{error}</div>}
@@ -946,17 +1080,163 @@ export function IntegrationsScreen({ integrations, onRefresh, navigate }) {
           value={provider}
           onChange={handleProviderSwitch}
           options={[
-            { value: 'custom', label: 'Any Domain' },
-            { value: 'aws', label: 'AWS' },
-            { value: 'cpanel', label: 'cPanel' },
-            { value: 'vercel', label: 'Vercel' },
-            { value: 'cloudflare', label: 'Cloudflare' },
-            { value: 'gcp', label: 'GCP' },
-            { value: 'azure', label: 'Azure' }
+            { value: 'connected', label: `Connected (${integrations.length})`, icon: <ProviderIcon provider="connected" size={13} /> },
+            { value: 'custom', label: tabLabel('custom', 'Any Domain'), icon: <ProviderIcon provider="custom" size={13} /> },
+            { value: 'aws', label: tabLabel('aws', 'AWS'), icon: <ProviderIcon provider="aws" size={13} /> },
+            { value: 'cpanel', label: tabLabel('cpanel', 'cPanel'), icon: <ProviderIcon provider="cpanel" size={13} /> },
+            { value: 'vercel', label: tabLabel('vercel', 'Vercel'), icon: <ProviderIcon provider="vercel" size={13} /> },
+            { value: 'cloudflare', label: tabLabel('cloudflare', 'Cloudflare'), icon: <ProviderIcon provider="cloudflare" size={13} /> },
+            { value: 'gcp', label: tabLabel('gcp', 'GCP'), icon: <ProviderIcon provider="gcp" size={13} /> },
+            { value: 'azure', label: tabLabel('azure', 'Azure'), icon: <ProviderIcon provider="azure" size={13} /> }
           ]}
         />
       </div>
 
+      {isConnectedSpace ? (
+        <div>
+          <section className="summary-strip" aria-label="Connected Accounts Summary">
+            <div className="summary-cell">
+              <div className="cell-label">Total Connected</div>
+              <div className="cell-figure">{integrations.length}</div>
+              <div className="cell-sub">{activeIntegrationCount} active connection(s)</div>
+            </div>
+            <div className="summary-cell">
+              <div className="cell-label">Connected Websites / Domains</div>
+              <div className="cell-figure">{customDomainCount}</div>
+              <div className="cell-sub">Custom domains &amp; fixed hosting plans</div>
+            </div>
+            <div className="summary-cell">
+              <div className="cell-label">Connected Cloud Billing APIs</div>
+              <div className="cell-figure">{cloudApiCount}</div>
+              <div className="cell-sub">AWS, cPanel, Vercel, Cloudflare, GCP &amp; Azure</div>
+            </div>
+          </section>
+
+          {integrations.length === 0 ? (
+            <div className="sheet">
+              <div className="sheet-body" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+                <div>
+                  <strong style={{ fontSize: 14.5 }}>No websites or cloud accounts connected yet</strong>
+                  <div className="field-hint" style={{ marginTop: 3 }}>
+                    Pick <strong>Any Domain</strong> to track any website/host with zero API keys, or pick <strong>AWS</strong>, <strong>cPanel</strong>, <strong>Vercel</strong>, <strong>Cloudflare</strong>, <strong>GCP</strong>, or <strong>Azure</strong> to link read-only billing.
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-sm" onClick={() => handleProviderSwitch('custom')}>
+                    + Link Any Domain
+                  </button>
+                  <button type="button" className="btn btn-outline btn-sm" onClick={() => handleProviderSwitch('aws')}>
+                    + Link AWS / Cloud
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gap: 18 }}>
+              {['custom', 'aws', 'cpanel', 'vercel', 'cloudflare', 'gcp', 'azure'].map((provKey) => {
+                const group = integrations.filter((i) => i.provider === provKey);
+                if (group.length === 0) return null;
+                const pMeta = PROVIDER_META[provKey];
+                return (
+                  <div key={provKey} className="sheet">
+                    <div className="sheet-head">
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <ProviderIcon provider={provKey} size={16} />
+                          <h2 className="sheet-title">{pMeta?.label || provKey.toUpperCase()} ({group.length})</h2>
+                          <span className="tag tag-ok">Connected</span>
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        {group.length > 1 && (
+                          <button
+                            type="button"
+                            className="btn btn-outline btn-sm"
+                            disabled={Boolean(busy)}
+                            onClick={() => handleSyncAll(group)}
+                          >
+                            Sync All {pMeta?.shortLabel || pMeta?.label || provKey.toUpperCase()}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-outline btn-sm"
+                          onClick={() => handleProviderSwitch(provKey)}
+                        >
+                          Open {provKey === 'custom' ? 'Any Domain' : pMeta?.label} Tab &rarr;
+                        </button>
+                      </div>
+                    </div>
+                    <div className="table-scroll">
+                      <table className="ledger-table">
+                        <thead>
+                          <tr>
+                            <th>{provKey === 'custom' ? 'Website / Domain & Host' : 'Account / Resource'}</th>
+                            <th>Schedule</th>
+                            <th className="num">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {group.map((intg) => (
+                            <tr key={intg.id}>
+                              <td>
+                                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginBottom: 4 }}>
+                                  <span className="tag" style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                    <ProviderIcon provider={intg.provider} size={12} />
+                                    {pMeta?.label || String(intg.provider || '').toUpperCase()}
+                                  </span>
+                                  <span className={`tag ${intg.status === 'active' ? 'tag-ok' : 'tag-err'}`}>
+                                    {intg.status}
+                                  </span>
+                                </div>
+                                <div className="mono" style={{ fontSize: 12, wordBreak: 'break-all', fontWeight: 600 }}>
+                                  {integrationSubtitle(intg)}
+                                </div>
+                                <div className="field-hint" style={{ marginTop: 4 }}>
+                                  Last synced: {fmtTimestamp(intg.last_synced_at)}
+                                </div>
+                                {intg.last_error && (
+                                  <div className="inline-err" style={{ marginTop: 6 }}>
+                                    {intg.last_error}
+                                  </div>
+                                )}
+                              </td>
+                              <td style={{ whiteSpace: 'nowrap', fontSize: 12.5, color: 'var(--ink-2)' }}>
+                                Every {intg.sync_interval_hours}h
+                                <div className="field-hint">Tag: {intg.config?.tag_key || 'None'}</div>
+                              </td>
+                              <td className="num" style={{ whiteSpace: 'nowrap' }}>
+                                <div style={{ display: 'inline-flex', gap: 6 }}>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    disabled={busy === `sync-${intg.id}` || busy === 'sync-all'}
+                                    onClick={() => handleSync(intg.id)}
+                                  >
+                                    {busy === `sync-${intg.id}` ? 'Syncing...' : 'Sync Now'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-danger btn-sm"
+                                    onClick={() => handleDelete(intg.id)}
+                                  >
+                                    Disconnect
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
       {showPolicyHelp && (
         <div className="sheet" style={{ marginBottom: 20 }}>
           <div className="sheet-head">
@@ -1014,7 +1294,10 @@ export function IntegrationsScreen({ integrations, onRefresh, navigate }) {
       <div className="split-2">
         <div className="sheet">
           <div className="sheet-head">
-            <h2 className="sheet-title">Connect {meta.label} Billing</h2>
+            <h2 className="sheet-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <ProviderIcon provider={provider} size={16} />
+              <span>Connect {meta.label} Billing</span>
+            </h2>
             <button type="button" className="btn btn-outline btn-sm" onClick={fillDemo}>
               Fill Sandbox Demo
             </button>
@@ -1321,28 +1604,46 @@ export function IntegrationsScreen({ integrations, onRefresh, navigate }) {
 
         <div className="sheet">
           <div className="sheet-head">
-            <h2 className="sheet-title">Connected Accounts ({integrations.length})</h2>
+            <div>
+              <h2 className="sheet-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                <ProviderIcon provider={provider} size={16} />
+                <span>Connected {meta.label} ({scopedIntegrations.length})</span>
+              </h2>
+              <div className="field-hint">
+                Showing only {meta.label} connections.
+              </div>
+            </div>
+            {integrations.length > scopedIntegrations.length && (
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                onClick={() => handleProviderSwitch('connected')}
+              >
+                All Connected ({integrations.length})
+              </button>
+            )}
           </div>
-          {integrations.length === 0 ? (
-            <div className="sheet-body" style={{ color: 'var(--ink-3)' }}>
-              No cloud integrations connected yet.
+          {scopedIntegrations.length === 0 ? (
+            <div className="sheet-body" style={{ color: 'var(--ink-3)', fontSize: 13.5 }}>
+              No <strong>{meta.label}</strong> connections linked yet. Use the form on the left to add your first {meta.label} connection.
             </div>
           ) : (
             <div className="table-scroll">
               <table className="ledger-table">
                 <thead>
                   <tr>
-                    <th>Provider &amp; Account</th>
+                    <th>{provider === 'custom' ? 'Domain &amp; Host' : 'Account / Resource'}</th>
                     <th>Schedule</th>
                     <th className="num">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {integrations.map((intg) => (
+                  {scopedIntegrations.map((intg) => (
                     <tr key={intg.id}>
                       <td>
                         <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginBottom: 4 }}>
-                          <span className="tag" style={{ fontWeight: 600 }}>
+                          <span className="tag" style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                            <ProviderIcon provider={intg.provider} size={12} />
                             {PROVIDER_META[intg.provider]?.label || String(intg.provider || '').toUpperCase()}
                           </span>
                           <span className={`tag ${intg.status === 'active' ? 'tag-ok' : 'tag-err'}`}>
@@ -1392,6 +1693,8 @@ export function IntegrationsScreen({ integrations, onRefresh, navigate }) {
           )}
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

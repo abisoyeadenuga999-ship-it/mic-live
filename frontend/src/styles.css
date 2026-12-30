@@ -1568,12 +1568,32 @@ pre.code-block-env {
 .sliding-tabs {
   position: relative;
   display: inline-grid;
-  grid-template-columns: repeat(var(--tab-count, 3), minmax(94px, 1fr));
+  grid-template-columns: repeat(var(--tab-count, 3), minmax(84px, 1fr));
   padding: 3px;
   border-radius: 6px;
   background: var(--subtle);
   border: 1px solid var(--line);
   max-width: 100%;
+}
+
+@media (max-width: 1080px) {
+  .sliding-tabs.sliding-tabs-grid {
+    width: 100%;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 3px;
+  }
+  .sliding-tabs.sliding-tabs-grid .sliding-tabs-pill {
+    display: none;
+  }
+  .sliding-tabs.sliding-tabs-grid .sliding-tab-btn {
+    height: 33px;
+    border-radius: 4px;
+    border: 1px solid transparent;
+  }
+  .sliding-tabs.sliding-tabs-grid .sliding-tab-btn.active {
+    background: var(--sheet);
+    border-color: var(--line-strong);
+  }
 }
 
 .sliding-tabs-pill {
@@ -1706,7 +1726,7 @@ pre.code-block-env {
     grid-template-columns: repeat(var(--tab-count, 3), minmax(0, 1fr));
   }
   .sliding-tabs.sliding-tabs-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 3px;
   }
   .sliding-tabs.sliding-tabs-grid .sliding-tabs-pill {

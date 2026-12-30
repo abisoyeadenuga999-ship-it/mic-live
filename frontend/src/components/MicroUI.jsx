@@ -88,7 +88,10 @@ export function SlidingTabs({ options, value, onChange }) {
             className={`sliding-tab-btn ${active ? 'active' : ''}`}
             onClick={() => onChange(opt.value)}
           >
-            {opt.label}
+            <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}>
+              {opt.icon}
+              <span>{opt.label}</span>
+            </span>
           </button>
         );
       })}
